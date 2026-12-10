@@ -29,6 +29,7 @@ extern "C" {
 #define restrict __restrict__
 #endif
 
+#define SWIFT_NET_PREFETCH(memory_address) __builtin_prefetch(memory_address)
 #define SWIFT_NET_ALIGNED(bytes) __attribute__((aligned(bytes)))
 #define SWIFT_NET_PACKED __attribute__((packed))
 
@@ -166,7 +167,7 @@ struct SwiftNetPendingMessage {
     uint8_t* chunks_received;
     uint8_t* packet_data_start;
     uint32_t chunks_received_length;
-    uint32_t chunks_received_number;
+    _Atomic uint32_t chunks_received_number;
     #ifndef DISABLE_DYNAMIC_RATE_LIMITING
     uint32_t last_index_checked;
     uint32_t last_chunks_received_number;
@@ -336,6 +337,7 @@ struct SwiftNetClientConnection {
     struct SwiftNetPacketCallbackQueue packet_callback_queue;
     _Atomic(void (*)(struct SwiftNetClientPacketData* const, void* const user)) packet_handler;
     _Atomic(void*) packet_handler_user_arg;
+    struct TxQueueConnection* tx_queue_connection;
     pthread_mutex_t process_packets_mtx;
     pthread_mutex_t execute_callback_mtx;
     pthread_cond_t process_packets_cond;
@@ -362,6 +364,7 @@ struct SwiftNetServer {
     struct SwiftNetPacketCallbackQueue packet_callback_queue;
     _Atomic(void (*)(struct SwiftNetServerPacketData* const, void* const user)) packet_handler;
     _Atomic(void*) packet_handler_user_arg;
+    struct TxQueueConnection* tx_queue_connection;
     pthread_mutex_t process_packets_mtx;
     pthread_mutex_t execute_callback_mtx;
     pthread_cond_t process_packets_cond;
@@ -416,7 +419,22 @@ extern void swiftnet_client_send_packet(
 extern void swiftnet_server_send_packet(
     struct SwiftNetServer* const server,
     struct SwiftNetPacketBuffer* restrict const packet,
-    const struct SwiftNetClientAddrData target,
+    struct SwiftNetClientAddrData target,
+    const uint32_t bytes_to_send
+);
+
+// Send a packet from the client to its connected server and wait till sent.
+extern void swiftnet_client_send_packet_and_wait(
+    struct SwiftNetClientConnection* const client,
+    struct SwiftNetPacketBuffer* restrict const packet,
+    const uint32_t bytes_to_send
+);
+
+// Send a packet from the server to a specified client and wait till sent.
+extern void swiftnet_server_send_packet_and_wait(
+    struct SwiftNetServer* const server,
+    struct SwiftNetPacketBuffer* restrict const packet,
+    struct SwiftNetClientAddrData target,
     const uint32_t bytes_to_send
 );
 
@@ -490,7 +508,7 @@ extern struct SwiftNetClientPacketData* swiftnet_client_make_request(
 extern struct SwiftNetServerPacketData* swiftnet_server_make_request(
     struct SwiftNetServer* const server,
     struct SwiftNetPacketBuffer* const packet,
-    const struct SwiftNetClientAddrData addr_data,
+    struct SwiftNetClientAddrData addr_data,
     const uint32_t timeout_ms,
     const uint32_t bytes_to_send
 );

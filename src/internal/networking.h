@@ -39,6 +39,21 @@
             if(packet_metadata != NULL) memcpy(buffer_name + sizeof(*eth_hdr) + sizeof(*ip_header) + sizeof(*chunk_metadata), packet_metadata, sizeof(struct SwiftNetPacketMetadata)); \
         }
 
+    #define CONSTRUCT_EXISTING_PACKET(ip_header, chunk_metadata, packet_metadata, network_data, eth_hdr, buffer_size, ptr) \
+        if((network_data)->addr_type == DLT_NULL) { \
+            uint32_t family = PF_INET; \
+            memcpy(ptr, &family, sizeof(family)); \
+            memcpy(ptr + sizeof(family), ip_header, sizeof(*ip_header)); \
+            memcpy(ptr + sizeof(family) + sizeof(*ip_header), chunk_metadata, sizeof(*chunk_metadata)); \
+            if(packet_metadata != NULL) memcpy(ptr + sizeof(family) + sizeof(*ip_header) + sizeof(*chunk_metadata), packet_metadata, sizeof(struct SwiftNetPacketMetadata)); \
+        } else if((network_data)->addr_type == DLT_EN10MB){ \
+            memcpy(ptr, eth_hdr, sizeof(*eth_hdr)); \
+            memcpy(ptr + sizeof(*eth_hdr), ip_header, sizeof(*ip_header)); \
+            memcpy(ptr + sizeof(*eth_hdr) + sizeof(*ip_header), chunk_metadata, sizeof(*chunk_metadata)); \
+            if(packet_metadata != NULL) memcpy(ptr + sizeof(*eth_hdr) + sizeof(*ip_header) + sizeof(*chunk_metadata), packet_metadata, sizeof(struct SwiftNetPacketMetadata)); \
+        }
+
+
     #define FREE_PACKET_CONSTRUCTION(buffer_name, network_data)
 
     extern void swiftnet_pcap_open(const char* const restrict net_interface, struct SwiftNetNetworkData* const network_data);
@@ -74,14 +89,24 @@
         pcap_close((network_data)->pcap); \
         pcap_freecode(&(network_data)->fp);
 
-    #define SWIFTNET_SEND_PACKET(network_data, buffer, len, packet_metadata) \
-	while(swiftnet_pcap_send((network_data)->pcap, buffer, len + GET_PREPEND_SIZE(network_data) + PACKET_HEADER_SIZE + (packet_metadata ? sizeof(struct SwiftNetPacketMetadata) : 0)) == -2) { \
-        usleep(2000); \
+    #define SWIFTNET_SEND_PACKET(network_data, buffer, len, packet_metadata, on_drop) \
+    for(;;) { \
+        const int send_ret_ = swiftnet_pcap_send((network_data)->pcap, buffer, \
+            len + GET_PREPEND_SIZE(network_data) + PACKET_HEADER_SIZE + \
+            ((packet_metadata) ? sizeof(struct SwiftNetPacketMetadata) : 0)); \
+        if(send_ret_ == -2) { usleep(2000); continue; } \
+        if(send_ret_ == -3) { on_drop; } \
+        break; \
     }
 
-    #define SWIFTNET_SEND_INTERNAL_PACKET(network_data, buffer, len, packet_metadata) \
-	while(swiftnet_pcap_send((network_data)->pcap, buffer, len + GET_PREPEND_SIZE(network_data) + PACKET_HEADER_SIZE + (packet_metadata ? sizeof(struct SwiftNetPacketMetadata) : 0)) == -2) { \
-        usleep(2000); \
+    #define SWIFTNET_SEND_INTERNAL_PACKET(network_data, buffer, len, packet_metadata, on_drop) \
+	for(;;) { \
+        const int send_ret_ = swiftnet_pcap_send((network_data)->pcap, buffer, \
+            len + GET_PREPEND_SIZE(network_data) + PACKET_HEADER_SIZE + \
+            ((packet_metadata) ? sizeof(struct SwiftNetPacketMetadata) : 0)); \
+        if(send_ret_ == -2) { usleep(2000); continue; } \
+        if(send_ret_ == -3) { on_drop; } \
+        break; \
     }
 
 #elif defined(SWIFT_NET_BACKEND_DPDK)

@@ -1,12 +1,14 @@
 #include "swift_net.h"
 #include "internal/internal.h"
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/_types/_useconds_t.h>
 #include <sys/time.h>
 #include <unistd.h>
 
-static inline void cleanup_packets_completed(struct SwiftNetHashMap* const packets_completed, const bool closing) {
+MAYBE_UNUSED static inline void cleanup_packets_completed(struct SwiftNetHashMap* const packets_completed, const bool closing) {
     LOCK_ATOMIC_DATA_TYPE(&packets_completed->atomic_lock);
 
     LOOP_HASHMAP(packets_completed, struct SwiftNetPacketCompleted*, 
@@ -27,7 +29,9 @@ static inline void cleanup_packets_completed(struct SwiftNetHashMap* const packe
     UNLOCK_ATOMIC_DATA_TYPE(&packets_completed->atomic_lock);
 }
 
-static inline void cleanup_pending_messages(struct SwiftNetHashMap* const pending_messages, const bool closing) {
+MAYBE_UNUSED static inline void cleanup_pending_messages(struct SwiftNetHashMap* const pending_messages, const bool closing) {
+    uint32_t chunks_received_number;
+
     LOCK_ATOMIC_DATA_TYPE(&pending_messages->atomic_lock);
 
     LOOP_HASHMAP(pending_messages, struct SwiftNetPendingMessage*, 
@@ -36,9 +40,11 @@ static inline void cleanup_pending_messages(struct SwiftNetHashMap* const pendin
             allocator_free(&pending_message_memory_allocator, hashmap_data);
         }
 
-        if (hashmap_data->bg_last_chunks_received != hashmap_data->chunks_received_number) {
+        chunks_received_number = atomic_load_explicit(&hashmap_data->chunks_received_number, memory_order_acquire);
+
+        if (hashmap_data->bg_last_chunks_received != chunks_received_number) {
             hashmap_data->marked_cleanup = false;
-            hashmap_data->bg_last_chunks_received = hashmap_data->chunks_received_number;
+            hashmap_data->bg_last_chunks_received = chunks_received_number;
 
             continue;
         }
@@ -55,21 +61,29 @@ static inline void cleanup_pending_messages(struct SwiftNetHashMap* const pendin
     UNLOCK_ATOMIC_DATA_TYPE(&pending_messages->atomic_lock);
 }
 
-static inline void handle_listener(struct Listener* const current_listener, const bool closing) {
+static inline void handle_listener(struct Listener* const current_listener, MAYBE_UNUSED const bool closing) {
     struct SwiftNetHashMap* const client_connections = &current_listener->client_connections;
     struct SwiftNetHashMap* const servers = &current_listener->servers;
+
+    struct pcap_stat stats;
+
+    if (pcap_stats(current_listener->network_data.pcap, &stats) == 0) {
+        printf("received: %u\n", stats.ps_recv);
+        printf("dropped: %u\n", stats.ps_drop);
+        printf("interface dropped: %u\n", stats.ps_ifdrop);
+    }
 
     LOCK_ATOMIC_DATA_TYPE(&servers->atomic_lock);
     LOCK_ATOMIC_DATA_TYPE(&client_connections->atomic_lock);
 
     LOOP_HASHMAP(client_connections, struct SwiftNetClientConnection*,
-        cleanup_packets_completed(&hashmap_data->packets_completed, closing);
-        cleanup_pending_messages(&hashmap_data->pending_messages, closing);
+        //cleanup_packets_completed(&hashmap_data->packets_completed, closing);
+        //cleanup_pending_messages(&hashmap_data->pending_messages, closing);
     )
 
     LOOP_HASHMAP(servers, struct SwiftNetClientConnection*,
-        cleanup_packets_completed(&hashmap_data->packets_completed, closing);
-        cleanup_pending_messages(&hashmap_data->pending_messages,  closing);
+        //cleanup_packets_completed(&hashmap_data->packets_completed, closing);
+       // cleanup_pending_messages(&hashmap_data->pending_messages,  closing);
     )
 
     UNLOCK_ATOMIC_DATA_TYPE(&servers->atomic_lock);

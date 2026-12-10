@@ -31,6 +31,10 @@ static inline void close_background_service(void) {
 void swiftnet_cleanup(void) {
     close_background_service();
 
+    atomic_store_explicit(&tx_queue_worker_distributor.stop_workers, true, memory_order_release);
+
+    join_workers();
+
     allocator_destroy(&packet_queue_node_memory_allocator ENABLE_INTERNAL_CHECK);
     allocator_destroy(&packet_callback_queue_node_memory_allocator ENABLE_INTERNAL_CHECK);
     allocator_destroy(&server_packet_data_memory_allocator ENABLE_INTERNAL_CHECK);

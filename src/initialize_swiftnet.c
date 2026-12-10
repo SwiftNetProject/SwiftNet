@@ -58,6 +58,8 @@ pthread_t memory_cleanup_thread;
 
 _Atomic bool swiftnet_closing;
 
+struct TxQueueWorkerDistributor tx_queue_worker_distributor;
+
 static inline void initialize_allocators(void) {
     packet_queue_node_memory_allocator = allocator_create(sizeof(struct SwiftNetPacketQueueNode), 40 * SWIFT_NET_MEMORY_USAGE);
     packet_callback_queue_node_memory_allocator = allocator_create(sizeof(struct SwiftNetPacketCallbackQueueNode), 40 * SWIFT_NET_MEMORY_USAGE);
@@ -133,6 +135,8 @@ void swiftnet_initialize(void) {
     }
     #endif
 
+    start_workers();
+
     int temp_socket;
     struct sockaddr_in remote = {0};
     struct sockaddr private_sockaddr;
@@ -141,6 +145,10 @@ void swiftnet_initialize(void) {
     seed = (uint64_t)rand();
 
     atomic_store_explicit(&swiftnet_closing, false, memory_order_release);
+
+    for (uint32_t i = 0; i < SIZEOF_FIELD(struct TxQueueWorkerDistributor, connections) / sizeof(struct TxQueueConnection); i++) {
+        tx_queue_worker_distributor.connections[i].connection_allocated = 0;
+    }
 
     goto create_temp_socket;
 

@@ -65,6 +65,8 @@ static inline void packet_completed(const uint16_t packet_id, const uint16_t sou
     struct SwiftNetPacketCompleted* new_packet_completed;
     struct PacketCompletedKey* key;
 
+    printf("packet completed rx size\n");
+
 
     new_packet_completed = allocator_allocate(&packet_completed_memory_allocator);
     *new_packet_completed = (struct SwiftNetPacketCompleted){.packet_id = packet_id, .marked_cleanup = false};
@@ -193,7 +195,7 @@ static inline void pass_callback_execution(void* const packet_data, struct Swift
 }
 
 static inline bool chunk_already_received(const uint8_t* restrict const chunks_received, const uint32_t index) {
-    return (chunks_received[index / 8] & (1U << (index % 8))) != 0;
+    return (chunks_received[index / 8] & (UINT8_C(1) << (index % 8))) != 0;
 }
 
 static inline void chunk_received(uint8_t* restrict const chunks_received, const uint32_t index) {
@@ -291,7 +293,7 @@ static inline void signal_delay_change(const enum SwiftNetPacketDelayUpdateStatu
     struct SwiftNetPacketMetadata packet_metadata_new;
 
 
-    send_server_info_ip_header = construct_ip_header(ip_header->ip_src, PACKET_HEADER_SIZE + sizeof(status), ip_header->ip_id);
+    send_server_info_ip_header = construct_ip_header(ip_header->ip_src, PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata) + sizeof(status), ip_header->ip_id);
 
     chunk_metadata_new = construct_chunk_metadata(
         PACKET_DELAY_UPDATE,
@@ -308,9 +310,9 @@ static inline void signal_delay_change(const enum SwiftNetPacketDelayUpdateStatu
 
     memcpy(DATA_LOCATION(buffer, net_data, true), &status, sizeof(status));
 
-    HANDLE_CHECKSUM(buffer, 0, net_data, true);
+    HANDLE_CHECKSUM(buffer, sizeof(status), net_data, true);
     
-    SWIFTNET_SEND_INTERNAL_PACKET(net_data, buffer, 0, true);
+    SWIFTNET_SEND_INTERNAL_PACKET(net_data, buffer, sizeof(status), true, (void)0);
 
     FREE_PACKET_CONSTRUCTION(buffer, net_data);
 }
@@ -397,7 +399,7 @@ process_packet:
         goto exit;
     }
 
-    if (cache_processing != NULL) {
+    if(cache_processing != NULL) {
         if (cache_processing->cache_size == 0) {
             cache_processing = NULL;
 
@@ -508,7 +510,7 @@ process_node:
         }
     }
 
-    if(pending_message != NULL) {
+    if(pending_message != NULL && !IS_NET_MESSAGE(chunk_metadata.packet_type)) {
         if (chunk_already_received(pending_message->chunks_received, chunk_metadata.chunk_index)) {
             allocator_free(&packet_buffer_memory_allocator, packet_buffer);
 
@@ -529,7 +531,7 @@ process_node:
                     send_debug_message("Received corrupted packet: {\"source_ip_address\": \"%s\", \"source_port\": %d, \"packet_id\": %d, \"received_checsum\": %d, \"real_checksum\": %d}\n", inet_ntoa(ip_header.ip_src), chunk_metadata.port_info.source_port, ip_header.ip_id, checksum_received, crc32(packet_buffer, node->data_read));
                 }
             #endif
-
+            
             allocator_free(&packet_buffer_memory_allocator, packet_buffer);
 
             goto next_packet;
@@ -543,6 +545,8 @@ process_node:
     #endif
 
     mtu = MIN(packet_metadata.maximum_transmission_unit, maximum_transmission_unit);
+
+    printf("processing packet type: %d\n", chunk_metadata.packet_type);
 
     switch(chunk_metadata.packet_type) {
         case REQUEST_INFORMATION:
@@ -568,7 +572,7 @@ process_node:
 
             HANDLE_CHECKSUM(buffer, sizeof(struct SwiftNetServerInformation), &network_data, false);
             
-            SWIFTNET_SEND_INTERNAL_PACKET(&network_data, buffer, sizeof(struct SwiftNetServerInformation), false);
+            SWIFTNET_SEND_INTERNAL_PACKET(&network_data, buffer, sizeof(struct SwiftNetServerInformation), false, NULL);
 
             FREE_PACKET_CONSTRUCTION(buffer, &network_data);
 
@@ -590,13 +594,15 @@ process_node:
             uint32_t packet_length;
             uint16_t packet_length_net_order;
 
+            printf("req\n");
+
 
             case_mtu = MIN(packet_metadata.maximum_transmission_unit, maximum_transmission_unit);
 
             if(pending_message == NULL) {
                 packet_already_completed = check_packet_already_completed(ip_header.ip_id, chunk_metadata.port_info.source_port, packets_completed_history);
                 if(likely(packet_already_completed == true)) {
-                    send_packet_ip_header = construct_ip_header(ip_header.ip_src, PACKET_HEADER_SIZE, ip_header.ip_id);
+                    send_packet_ip_header = construct_ip_header(ip_header.ip_src, PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata), ip_header.ip_id);
 
                     send_chunk_metadata = construct_chunk_metadata(
                         SUCCESSFULLY_RECEIVED_PACKET,
@@ -609,11 +615,11 @@ process_node:
 
                     send_packet_metadata = construct_packet_metadata(0, 1);
 
-                    HANDLE_PACKET_CONSTRUCTION(&send_packet_ip_header, &send_chunk_metadata, &packet_metadata, &network_data, &eth_hdr, 0, buffer);
+                    HANDLE_PACKET_CONSTRUCTION(&send_packet_ip_header, &send_chunk_metadata, &send_packet_metadata, &network_data, &eth_hdr, 0, buffer);
 
                     HANDLE_CHECKSUM(buffer, 0, &network_data, true);
 
-                    SWIFTNET_SEND_INTERNAL_PACKET(&network_data, buffer, 0, true);
+                    SWIFTNET_SEND_INTERNAL_PACKET(&network_data, buffer, 0, true, (void)0);
 
                     allocator_free(&packet_buffer_memory_allocator, packet_buffer);
 
@@ -621,6 +627,8 @@ process_node:
 
                     goto next_packet;
                 }
+
+                printf("packet not completed but null\n");
 
                 allocator_free(&packet_buffer_memory_allocator, packet_buffer);
 
@@ -662,7 +670,7 @@ process_node:
 
                 HANDLE_CHECKSUM(buffer, data_len, &network_data, true);
 
-                SWIFTNET_SEND_INTERNAL_PACKET(&network_data, buffer, data_len, true);
+                SWIFTNET_SEND_INTERNAL_PACKET(&network_data, buffer, data_len, true, (void)0);
 
                 FREE_PACKET_CONSTRUCTION(buffer, &network_data);
 
@@ -685,7 +693,7 @@ process_node:
             HANDLE_CHECKSUM(buffer, lost_indexes_size, &network_data, true);
 
             // CONTINUE
-            SWIFTNET_SEND_INTERNAL_PACKET(&network_data, buffer, lost_indexes_size, true);
+            SWIFTNET_SEND_INTERNAL_PACKET(&network_data, buffer, lost_indexes_size, true, (void)0);
 
             FREE_PACKET_CONSTRUCTION(buffer, &network_data);
 
@@ -884,6 +892,7 @@ process_node:
     } else {
         uint32_t bytes_to_write;
         uint32_t data_already_written;
+        uint32_t chunks_received_number;
 
         data_already_written = chunk_data_size - sizeof(struct SwiftNetPacketMetadata) + (chunk_data_size * (chunk_metadata.chunk_index - 1));
 
@@ -893,9 +902,9 @@ process_node:
             memcpy(&sender.mac_address, eth_hdr.ether_shost, sizeof(sender.mac_address));
         }
 
-        if(pending_message->chunks_received_number + 1 == packet_metadata.chunk_amount) {
+        chunks_received_number = atomic_fetch_add_explicit(&pending_message->chunks_received_number, 1, memory_order_acq_rel);
 
-            pending_message->chunks_received_number++;
+        if(chunks_received_number + 1 == packet_metadata.chunk_amount) {
 
             // Completed the packet
             memcpy(pending_message->packet_data_start + data_already_written, packet_data, bytes_to_write);
@@ -994,7 +1003,7 @@ process_node:
 
 
             new_packets = chunk_metadata.chunk_index - pending_message->last_index_checked;
-            new_packets_validated = pending_message->chunks_received_number - pending_message->last_chunks_received_number;
+            new_packets_validated = chunks_received_number - pending_message->last_chunks_received_number;
 
             if (pending_message->sending_lost_packets == false) {
                 if (new_packets > 50) {
@@ -1005,7 +1014,7 @@ process_node:
                         signal_delay_change(INCREASE_DELAY, &ip_header, source_port, chunk_metadata.port_info.source_port, &eth_hdr, &network_data);
                     }
 
-                    pending_message->last_chunks_received_number = pending_message->chunks_received_number;
+                    pending_message->last_chunks_received_number = chunks_received_number;
                     pending_message->last_index_checked = chunk_metadata.chunk_index;
                 }
             }
@@ -1014,8 +1023,6 @@ process_node:
             memcpy(chunk_metadata.chunk_index == 0 ? pending_message->packet_data_start : pending_message->packet_data_start + chunk_data_size - sizeof(struct SwiftNetPacketMetadata) + (chunk_data_size * (chunk_metadata.chunk_index - 1)), packet_data, bytes_to_write);
 
             chunk_received(pending_message->chunks_received, chunk_metadata.chunk_index);
-
-            pending_message->chunks_received_number++;
 
             allocator_free(&packet_buffer_memory_allocator, packet_buffer);
 

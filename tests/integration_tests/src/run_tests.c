@@ -26,7 +26,6 @@ int main(void) {
     get_private_ip_from_socket();
 
     struct Test tests[] = {
-        // Loopback tests
         {
             .function = test_sending_packet,
             .args = {.test_sending_packet_args = {

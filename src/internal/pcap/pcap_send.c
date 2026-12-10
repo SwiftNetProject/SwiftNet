@@ -9,9 +9,8 @@ int swiftnet_pcap_send(pcap_t* const pcap, const uint8_t* restrict const data, c
     ret = pcap_inject(pcap, data, (size_t)len);
 
     if(ret == -1) {
-        if(errno == ENOBUFS) {
-            return -2;
-        }
+        if(errno == ENOBUFS) return -2;
+        else if(errno == EBADF) return -3;
 
         PRINT_ERROR("inject error: %s", pcap_geterr(pcap));
         return -1;

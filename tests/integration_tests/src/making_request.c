@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "../../../src/swift_net.h"
 #include <stdatomic.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
 
@@ -15,6 +16,7 @@ static _Atomic int g_test_result = INT_MAX;
 static _Atomic (uint8_t*) g_request_data = NULL;
 static _Atomic (uint8_t*) g_response_data = NULL;
 
+static _Atomic bool g_sent_request = false;
 static _Atomic bool g_sent_response = false; 
 
 static _Atomic uint32_t g_request_data_len = 0;
@@ -23,12 +25,18 @@ static _Atomic uint32_t g_response_data_len = 0;
 const uint8_t g_make_request_code = 0xFF;
 
 static void wait_until_response_sent(void) {
+    while (atomic_load_explicit(&g_sent_request, memory_order_acquire) == false) {
+        usleep(1000);
+    }
+
     while (atomic_load_explicit(&g_sent_response, memory_order_acquire) == false) {
         usleep(1000);
     }
 }
 
 static void reset_test_state(void) {
+    printf("reseting test state\n");
+
     swiftnet_server_cleanup(atomic_load_explicit(&g_server, memory_order_acquire));
     swiftnet_client_cleanup(atomic_load_explicit(&g_client_conn, memory_order_acquire));
 
@@ -48,6 +56,7 @@ static void reset_test_state(void) {
     atomic_store_explicit(&g_server, NULL, memory_order_release);
 
     atomic_store_explicit(&g_sent_response, false, memory_order_release);
+    atomic_store_explicit(&g_sent_request, false, memory_order_release);
 
     atomic_store_explicit(&g_test_result, INT_MAX, memory_order_release);
 }
@@ -182,11 +191,13 @@ static void on_server_packet(struct SwiftNetServerPacketData* packet, void* cons
 
         struct SwiftNetServerPacketData* response = swiftnet_server_make_request(server, &buffer, packet->metadata.sender, 1000, request_data_len);
 
+        atomic_store_explicit(&g_sent_request, true, memory_order_release);
+
         swiftnet_server_destroy_packet_buffer(&buffer, server);
 
         if (response == NULL) {
             int result = atomic_load_explicit(&g_test_result, memory_order_acquire);
-            if (result == INT_MAX) {
+            if (result == -1) {
                 swiftnet_server_destroy_packet_data(packet, server);
 
                 return;
@@ -291,6 +302,8 @@ int test_making_request(const union Args* args_ptr) {
 
         struct SwiftNetClientPacketData* const response = swiftnet_client_make_request(client_conn, &buffer, 1000, args.request_data_len);
 
+        atomic_store_explicit(&g_sent_request, true, memory_order_release);
+
         swiftnet_client_destroy_packet_buffer(&buffer, client_conn);
 
         if (response == NULL) {
@@ -344,7 +357,7 @@ int test_making_request(const union Args* args_ptr) {
 
         swiftnet_append_to_buffer(&g_make_request_code, sizeof(g_make_request_code), &buffer);
 
-        swiftnet_client_send_packet(client_conn, &buffer, sizeof(g_make_request_code));
+        swiftnet_client_send_packet_and_wait(client_conn, &buffer, sizeof(g_make_request_code));
 
         swiftnet_client_destroy_packet_buffer(&buffer, client_conn);
 

@@ -123,7 +123,7 @@ static void on_server_packet(struct SwiftNetServerPacketData* packet, void* cons
 
         struct SwiftNetPacketBuffer buf = swiftnet_server_create_packet_buffer(size, server);
         swiftnet_append_to_buffer(send_data, size, &buf);
-        swiftnet_server_send_packet(atomic_load_explicit(&g_server, memory_order_acquire), &buf, packet->metadata.sender, size);
+        swiftnet_server_send_packet_and_wait(atomic_load_explicit(&g_server, memory_order_acquire), &buf, packet->metadata.sender, size);
         swiftnet_server_destroy_packet_buffer(&buf, server);
 
         swiftnet_server_destroy_packet_data(packet, server);
@@ -186,7 +186,7 @@ int test_sending_packet(const union Args* args_ptr) {
 
     struct SwiftNetPacketBuffer buf = swiftnet_client_create_packet_buffer(args.server_data_len, client_conn);
     swiftnet_append_to_buffer(atomic_load_explicit(&g_server_data, memory_order_acquire), args.server_data_len, &buf);
-    swiftnet_client_send_packet(client_conn, &buf, args.server_data_len);
+    swiftnet_client_send_packet_and_wait(client_conn, &buf, args.server_data_len);
     swiftnet_client_destroy_packet_buffer(&buf, client_conn);
 
     atomic_store_explicit(&g_server_send_done, true, memory_order_release);

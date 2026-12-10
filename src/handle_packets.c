@@ -3,6 +3,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/_endian.h>
 #include <unistd.h>
 #include <string.h>
 #include "internal/internal.h"
@@ -58,6 +59,26 @@ static inline struct SwiftNetPacketQueueNode* construct_node(const uint32_t data
     return node;
 }
 
+static inline void process_memory_ordering(const struct SwiftNetNetworkData* restrict const network_data, const struct ReceiverPacketData* const restrict packet_data) {
+    struct SwiftNetIp* restrict ip_header;
+    uint16_t new_ip_len;
+    uint16_t new_ip_id;
+    uint16_t new_ip_off;
+    uint16_t new_ip_sum;
+
+    ip_header = (struct SwiftNetIp*)(packet_data->data + GET_PREPEND_SIZE(network_data));
+
+    new_ip_len = ntohs(ip_header->ip_len);
+    new_ip_id = ntohs(ip_header->ip_id);
+    new_ip_off = ntohs(ip_header->ip_off);
+    new_ip_sum = ntohs(ip_header->ip_sum);
+
+    ip_header->ip_len = new_ip_len;
+    ip_header->ip_id = new_ip_id;
+    ip_header->ip_off = new_ip_off;
+    ip_header->ip_sum = new_ip_sum;
+}
+
 static inline bool valid_chunk_metadata(const struct SwiftNetNetworkData* restrict const network_data, const struct ReceiverPacketData* const restrict packet_data) {
     struct SwiftNetChunkMetadata* restrict chunk_metadata;
 
@@ -71,19 +92,29 @@ static inline bool valid_chunk_metadata(const struct SwiftNetNetworkData* restri
 static inline bool valid_ip_header(const struct SwiftNetNetworkData* restrict const network_data, const struct ReceiverPacketData* const restrict packet_data) {
     struct SwiftNetIp* restrict ip_header;
     bool valid_const_fields;
+    bool valid_ip_header;
+    uint16_t valid_ip_sum;
 
 
     ip_header = (struct SwiftNetIp*)(packet_data->data + GET_PREPEND_SIZE(network_data));
+
+
+    valid_ip_sum = ip_header->ip_sum;
+
+    ip_header->ip_sum = htons(0);
+    
+    valid_ip_header = valid_ip_sum == htons(ip_checksum((uint8_t*)ip_header));
+
+    process_memory_ordering(network_data, packet_data);
 
     valid_const_fields = (
         ip_header->ip_hl == 5 &&
         ip_header->ip_v == 4 &&
         ip_header->ip_tos == 0 &&
-        ip_header->ip_off == htons(0) &&
-        ip_header->ip_ttl == 64
+        ip_header->ip_off == 0
     );
 
-    return valid_const_fields && ip_checksum((uint8_t*)ip_header) == 0;
+    return valid_const_fields && valid_ip_header;
 }
 
 static inline bool valid_packet(const struct SwiftNetNetworkData* restrict const network_data, const struct ReceiverPacketData* const restrict packet_data) {
@@ -110,6 +141,7 @@ static inline void swiftnet_handle_packets(
     addr_type = GET_ADDR_TYPE(network_data);
 
     if (!valid_packet(network_data, &packet_data)) {
+        printf("invalid packet\n");
         goto exit;   
     }
 
@@ -249,7 +281,6 @@ static inline uint8_t handle_correct_receiver(const enum ConnectionType connecti
         UNLOCK_ATOMIC_DATA_TYPE(&listener->client_connections.atomic_lock);
 
         if (unlikely(client_connection == NULL)) {
-            printf("no cc\n");
             return 0;
         }
 
@@ -264,8 +295,6 @@ static inline uint8_t handle_correct_receiver(const enum ConnectionType connecti
         struct SwiftNetServer* server;
 
         LOCK_ATOMIC_DATA_TYPE(&listener->servers.atomic_lock);
-
-        printf("dest port: %d\n", port_info->destination_port);
 
         server = hashmap_get(&port_info->destination_port, sizeof(uint16_t), &listener->servers);
 
@@ -289,6 +318,8 @@ static void pcap_packet_handle(uint8_t* const user, const struct pcap_pkthdr* re
     listener = (struct Listener*)user;
 
     port_info = (struct SwiftNetPortInfo*)(packet + PACKET_PREPEND_SIZE(listener->addr_type) + sizeof(struct SwiftNetIp) + offsetof(struct SwiftNetChunkMetadata, port_info));
+
+    printf("packet type gotten: %d\n", *(uint8_t*)(packet + PACKET_PREPEND_SIZE(listener->addr_type) + sizeof(struct SwiftNetIp) + offsetof(struct SwiftNetChunkMetadata, packet_type)));
 
     struct ReceiverPacketData packet_data = (struct ReceiverPacketData){.data = packet, .data_len = hdr->caplen};
 

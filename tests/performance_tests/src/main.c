@@ -7,7 +7,7 @@
 #include "../../../src/swift_net.h"
 #include "../../shared.h"
 
-#define LOOPBACK true
+#define LOOPBACK false
 #define PACKET_SIZE 10000000 // 10 MILLION BYTES
 #define PACKETS_TO_SEND 10 // HOW MANY PACKETS TO SEND
 
@@ -22,6 +22,7 @@ static struct timespec start, end;
 static uint32_t packets_received = 0;
 static _Atomic bool finished = false;
 static uint8_t* data_to_send;
+static struct SwiftNetPacketBuffer buffers[PACKETS_TO_SEND];
 
 void packet_callback(struct SwiftNetServerPacketData* const packet_data, void* server) {
     packets_received++;
@@ -58,19 +59,29 @@ void send_large_packets(const bool loopback) {
 	exit(EXIT_FAILURE);
     }
 
-    swiftnet_append_to_buffer(data_to_send, PACKET_SIZE, &buffer);
+    data_to_send = malloc(PACKET_SIZE);
+
+    for (uint32_t i = 0; i < PACKETS_TO_SEND; i++) {
+        buffers[i] = swiftnet_client_create_packet_buffer(PACKET_SIZE, client);
+
+        swiftnet_append_to_buffer(data_to_send, PACKET_SIZE, &buffers[i]);
+    }
 
     clock_gettime(CLOCK_MONOTONIC, &start);;
 
     for (uint32_t i = 0; i < PACKETS_TO_SEND; i++) {
-        swiftnet_client_send_packet(client, &buffer, PACKET_SIZE);
+        swiftnet_client_send_packet(client, &buffers[i], PACKET_SIZE);
     }
 
     while (atomic_load_explicit(&finished, memory_order_acquire) == false) {
+        usleep(1000);
         continue;
     }
 
     swiftnet_client_destroy_packet_buffer(&buffer, client);
+    for (uint32_t i = 0; i < PACKETS_TO_SEND; i++) {
+        swiftnet_client_destroy_packet_buffer(&buffers[i], client);
+    }
 
     clock_gettime(CLOCK_MONOTONIC, &end);;
 

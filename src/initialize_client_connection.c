@@ -61,7 +61,7 @@ init_connection_request:
         }
     #endif
 
-    SWIFTNET_SEND_INTERNAL_PACKET(request_server_information_args->network_data, request_server_information_args->data, 0, true);
+    SWIFTNET_SEND_INTERNAL_PACKET(request_server_information_args->network_data, request_server_information_args->data, 0, true, goto exit);
 
     usleep(250000);
 
@@ -145,6 +145,8 @@ struct SwiftNetClientConnection* swiftnet_create_client(const char* const ip_add
     network_data = listener->network_data;
 
     new_connection->network_data = network_data;
+
+    new_connection->tx_queue_connection = tx_queue_append_connection(&network_data);
 
 
     // Request the server information, and proccess it

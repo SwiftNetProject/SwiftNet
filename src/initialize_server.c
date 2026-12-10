@@ -58,6 +58,8 @@ struct SwiftNetServer* swiftnet_create_server(const uint16_t port, const bool lo
 
     new_server->network_data = new_listener->network_data;
 
+    new_server->tx_queue_connection = tx_queue_append_connection(&new_listener->network_data);
+
     pthread_create(&new_server->process_packets_thread, NULL, swiftnet_server_process_packets, new_server);
     pthread_create(&new_server->execute_callback_thread, NULL, execute_packet_callback_server, new_server);
 

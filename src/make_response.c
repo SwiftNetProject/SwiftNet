@@ -4,11 +4,11 @@
 #ifndef SWIFT_NET_DISABLE_REQUESTS
 
 void swiftnet_client_make_response(struct SwiftNetClientConnection* const client, struct SwiftNetClientPacketData* const packet_data, struct SwiftNetPacketBuffer* const buffer, const uint32_t bytes_to_send) {
-    swiftnet_send_packet(client->maximum_transmission_unit, client->port_info, buffer, bytes_to_send, &client->server_addr, &client->packets_sending, client->eth_header, client->network_data, NULL, true, packet_data->metadata.packet_id);
+    swiftnet_send_packet(client->maximum_transmission_unit, client->port_info, buffer, bytes_to_send, &client->server_addr, &client->packets_sending, client->eth_header, client->network_data, true, client->tx_queue_connection, NULL, true, packet_data->metadata.packet_id);
 }
 
 void swiftnet_server_make_response(struct SwiftNetServer* const server, struct SwiftNetServerPacketData* const packet_data, struct SwiftNetPacketBuffer* const buffer, const uint32_t bytes_to_send) {
-    swiftnet_send_packet(packet_data->metadata.sender.maximum_transmission_unit, (struct SwiftNetPortInfo){.source_port = server->server_port, .destination_port = packet_data->metadata.port_info.source_port}, buffer, bytes_to_send, &packet_data->metadata.sender.sender_address, &server->packets_sending, server->eth_header, server->network_data, NULL, true, packet_data->metadata.packet_id);
+    swiftnet_send_packet(packet_data->metadata.sender.maximum_transmission_unit, (struct SwiftNetPortInfo){.source_port = server->server_port, .destination_port = packet_data->metadata.port_info.source_port}, buffer, bytes_to_send, &packet_data->metadata.sender.sender_address, &server->packets_sending, server->eth_header, server->network_data, true, server->tx_queue_connection, NULL, true, packet_data->metadata.packet_id);
 }
 
 #endif

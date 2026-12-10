@@ -5,7 +5,7 @@ rm -f Makefile
 rm -f cmake_install.cmake
 
 cd ../../../build
-cp profiles/pcap_perf_profile.cmake ./profile.cmake
+cp profiles/pcap_profile.cmake ./profile.cmake
 sudo ./build.sh
 cd ../tests/performance_tests/build
 

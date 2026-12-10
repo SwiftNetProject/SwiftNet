@@ -7,7 +7,7 @@
 #include <unistd.h>
 
 static inline void free_stack_lock(struct SwiftNetMemoryAllocatorStack* const stack, struct SwiftNetMemoryAllocator* const allocator) {
-    atomic_fetch_and_explicit(&allocator->occupied, ~(1u << stack->index), memory_order_acq_rel);
+    atomic_fetch_and_explicit(&allocator->occupied, ~(UINT64_C(1) << stack->index), memory_order_acq_rel);
 }
 
 #ifdef SWIFT_NET_INTERNAL_TESTING
@@ -164,9 +164,6 @@ struct SwiftNetMemoryAllocatorStack* find_free_pointer_stack(struct SwiftNetMemo
 
     bitmap = atomic_load_explicit(&allocator->occupied, memory_order_acquire);
 
-    goto find_free_stack;
-
-
 find_free_stack:
     if((bitmap | invalid_bitmap) == UINT64_MAX) {
         return NULL;
@@ -178,18 +175,15 @@ find_free_stack:
         return NULL;
     }
 
-    new_bitmap = bitmap | (1ULL << first_free);
+    new_bitmap = bitmap | (UINT64_C(1) << first_free);
 
-    if(!atomic_compare_exchange_strong_explicit(&allocator->occupied, &bitmap, new_bitmap, memory_order_release, memory_order_acquire)) {
+    if(!atomic_compare_exchange_strong_explicit(&allocator->occupied, &bitmap, new_bitmap, memory_order_acquire, memory_order_relaxed)) {
         goto find_free_stack;
     }
 
     stack = atomic_load_explicit(&allocator->stacks[first_free], memory_order_acquire);
 
-    goto process_stack;
-
-
-process_stack:
+// process stack
     stack_size = atomic_load_explicit(&stack->size, memory_order_acquire);
 
     valid_size = type == 0 ? (stack_size < allocator->chunk_item_amount) : (stack_size <= allocator->chunk_item_amount && stack_size > 0);
@@ -277,7 +271,7 @@ static void create_new_stack(struct SwiftNetMemoryAllocator* const memory_alloca
 
 
 acquire_creating_lock:
-    if(atomic_compare_exchange_strong_explicit(&memory_allocator->creating_stack, &creating_unlocked, STACK_CREATING_LOCKED, memory_order_release, memory_order_relaxed)) {
+    if(atomic_compare_exchange_strong_explicit(&memory_allocator->creating_stack, &creating_unlocked, STACK_CREATING_LOCKED, memory_order_acquire, memory_order_relaxed)) {
         goto allocate_stack;
     }
 
@@ -289,6 +283,13 @@ acquire_creating_lock:
 
 
 allocate_stack:
+    // check if max size of stacks has been reached
+    if (memory_allocator->stacks_allocated == 64) {
+        atomic_store_explicit(&memory_allocator->creating_stack, false, memory_order_release);
+
+        return;
+    }
+
     chunk_item_amount = memory_allocator->chunk_item_amount;
     item_size = memory_allocator->item_size;
 
@@ -335,22 +336,20 @@ void* allocator_allocate(struct SwiftNetMemoryAllocator* const memory_allocator)
     uint32_t size;
     void** ptr_to_data;
     void* item_ptr;
-    void* res;
 
 
+start:
     valid_stack = find_free_pointer_stack(memory_allocator, 1);
     
     if(valid_stack == NULL) {
         create_new_stack(memory_allocator);
 
-        res = allocator_allocate(memory_allocator);
-
-        return res;
+        goto start;
     }
 
-    size = atomic_fetch_sub(&valid_stack->size, 1);
+    size = atomic_fetch_sub_explicit(&valid_stack->size, 1, memory_order_acq_rel) - 1;
 
-    ptr_to_data = ((void**)valid_stack->pointers) + size - 1;
+    ptr_to_data = ((void**)valid_stack->pointers) + size;
 
     item_ptr = *ptr_to_data;
 
@@ -358,9 +357,8 @@ void* allocator_allocate(struct SwiftNetMemoryAllocator* const memory_allocator)
         set_memory_status(memory_allocator, item_ptr, 1);
     #endif
 
-    free_stack_lock(valid_stack, memory_allocator);
-
     ASAN_UNPOISON(item_ptr, memory_allocator->item_size);
+    free_stack_lock(valid_stack, memory_allocator);
 
     return item_ptr;
 }
@@ -372,6 +370,7 @@ void allocator_free(struct SwiftNetMemoryAllocator* const memory_allocator, void
     bool already_free;
     #endif
 
+start:
     #ifdef SWIFT_NET_INTERNAL_TESTING
         already_free = is_already_free(memory_allocator, memory_location);
 
@@ -383,14 +382,12 @@ void allocator_free(struct SwiftNetMemoryAllocator* const memory_allocator, void
 
     free_stack = find_free_pointer_stack(memory_allocator, 0);
     if(free_stack == NULL) {
-        create_new_stack(memory_allocator);
+        usleep(1000);
 
-        allocator_free(memory_allocator, memory_location);
-
-        return;
+        goto start;
     }
 
-    size = atomic_fetch_add(&free_stack->size, 1);
+    size = atomic_fetch_add_explicit(&free_stack->size, 1, memory_order_acq_rel);
 
     ((void**)free_stack->pointers)[size] = memory_location;
 
@@ -398,10 +395,8 @@ void allocator_free(struct SwiftNetMemoryAllocator* const memory_allocator, void
         set_memory_status(memory_allocator, memory_location, 0);
     #endif
 
-    free_stack_lock(free_stack, memory_allocator);
-
-
     ASAN_POISON(memory_location, memory_allocator->item_size);
+    free_stack_lock(free_stack, memory_allocator);
 }
 
 void allocator_destroy(struct SwiftNetMemoryAllocator* const memory_allocator

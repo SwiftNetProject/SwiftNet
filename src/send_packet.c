@@ -7,6 +7,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/_endian.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include "internal/internal.h"
 
@@ -18,7 +20,7 @@
 #endif
 
 PCAP_ONLY static inline ALWAYS_INLINE void prepare_packet_for_send(uint8_t* const dest_hdr_location, uint8_t* const temp_data_buffer, uint8_t* const prepend_buffer, const uint32_t data_exchange_size, const struct SwiftNetNetworkData* const network_data, const uint32_t chunk_index) {
-    if(temp_data_buffer != NULL) memcpy(temp_data_buffer, dest_hdr_location, data_exchange_size);
+   if(temp_data_buffer != NULL) memcpy(temp_data_buffer, dest_hdr_location, data_exchange_size);
 
     memcpy(dest_hdr_location, prepend_buffer, data_exchange_size);
 
@@ -35,7 +37,7 @@ DPDK_ONLY static inline ALWAYS_INLINE uint32_t calculate_dpdk_offset(const uint3
     return (chunk_index == 0 ? 0 : ((chunk_index-1) * (mtu - PACKET_HEADER_SIZE)) + mtu - PACKET_HEADER_SIZE - sizeof(struct SwiftNetPacketMetadata));
 }
 
-PCAP_ONLY static inline ALWAYS_INLINE uint32_t calculate_exchange_size(const uint8_t prepend_size, const uint32_t chunk_index) {
+PCAP_ONLY static inline ALWAYS_INLINE uint8_t calculate_exchange_size(const uint8_t prepend_size, const uint32_t chunk_index) {
     return prepend_size + PACKET_HEADER_SIZE + (chunk_index == 0 ? sizeof(struct SwiftNetPacketMetadata) : 0);
 }
 
@@ -43,7 +45,7 @@ PCAP_ONLY static inline ALWAYS_INLINE void cleanup_sent_packet(uint8_t* const de
     memcpy(dest_hdr_location, temp_data_buffer, data_exchange_size);
 }
 
-static inline enum RequestLostPacketsReturnType request_lost_packets_bitarray(const struct SwiftNetNetworkData* restrict const network_data, struct SwiftNetPacketSending* const packet_sending 
+__deprecated MAYBE_UNUSED static inline enum RequestLostPacketsReturnType request_lost_packets_bitarray(const struct SwiftNetNetworkData* restrict const network_data, struct SwiftNetPacketSending* const packet_sending 
 #ifdef SWIFT_NET_BACKEND_DPDK
     , struct rte_mbuf* restrict const raw_data_internal_mem_buf
 #elif defined(SWIFT_NET_BACKEND_PCAP)
@@ -58,9 +60,9 @@ request_lost_packets:
         send_debug_message("Requested list of lost packets: {\"packet_id\": %d}\n", htons(packet_sending->packet_id));
     }
 
-    SWIFTNET_SEND_INTERNAL_PACKET(network_data, raw_data, 0, true);
+   SWIFTNET_SEND_INTERNAL_PACKET(network_data, raw_data, 0, true, goto failed);
 
-   for(times_checked = 0; times_checked < 0xFF; times_checked++) {
+    for(times_checked = 0; times_checked < 0xFF; times_checked++) {
         status = atomic_load_explicit(&packet_sending->updated, memory_order_acquire);
 
         switch (status) {
@@ -80,9 +82,11 @@ request_lost_packets:
 
     goto request_lost_packets;
 
-    return 0xFF; // Unreachable
+failed:
+    return 0xFF;
 }
 
+/*
 static inline ALWAYS_INLINE void handle_lost_packets(
     struct SwiftNetPacketSending* const packet_sending,
     const struct SwiftNetPacketBuffer* restrict const packet, 
@@ -296,17 +300,181 @@ static inline ALWAYS_INLINE void handle_lost_packets(
     #ifdef SWIFT_NET_BACKEND_PCAP
     FREE_PACKET_CONSTRUCTION(prepend_buffer, network_data);
     #endif
+}*/
+
+void* tx_queue_process(void* const worker) {
+    struct TxQueueWorker* tx_queue_worker;
+    struct TxQueueNode* current_tx_queue_node;
+    uint64_t used_bitmap;
+    _Atomic(uint64_t)* used_bitmap_cur_pos;
+    uint8_t free_index;
+    uint16_t offset_x64;
+    uint32_t words;
+
+    // variables for processing
+    enum SwiftNetPacketSendingUpdated status;
+    uint16_t bytes_to_send;
+    uint16_t bytes_to_send_net_order;
+    uint32_t last_packet_off;
+    struct timeval tv;
+    PCAP_ONLY uint8_t data_exchange_size;
+    PCAP_ONLY uint8_t* buffer_header_location;
+    uint16_t bulk_index;
+
+
+    tx_queue_worker = worker;
+    words = (tx_queue_worker->queue.capacity + 63) / 64;
+
+reset_state:
+    used_bitmap_cur_pos = tx_queue_worker->queue.used_bitmap;
+    offset_x64 = 0;
+
+    goto load_used_bitmap;
+
+advance_pos:
+    if (used_bitmap_cur_pos + 1 >= tx_queue_worker->queue.used_bitmap + words) goto reset_state;
+    used_bitmap_cur_pos++;
+    offset_x64 = (uint16_t)(used_bitmap_cur_pos - tx_queue_worker->queue.used_bitmap);
+
+load_used_bitmap:
+    used_bitmap = atomic_load_explicit(used_bitmap_cur_pos, memory_order_acquire);
+
+    if(unlikely(atomic_load_explicit(&tx_queue_worker_distributor.stop_workers, memory_order_acquire) == true)) goto exit_thread;
+
+get_node:
+    if (used_bitmap == 0x00) goto advance_pos;
+
+    free_index = (uint8_t)__builtin_ctzll(used_bitmap);
+
+    used_bitmap &= ~(UINT64_C(1) << free_index);
+
+    current_tx_queue_node = &tx_queue_worker->queue.nodes[(offset_x64 * 64) + free_index];
+    bulk_index = 0;
+
+check_path:
+    if(current_tx_queue_node->tx_queue_connection->closed_connection == 1) goto drop_packet;
+    if(current_tx_queue_node->sending_lost_chunks) {if(current_tx_queue_node->processing_lost_chunks == 1) goto process_lost_chunks; else goto check_lost_chunks;};
+    if(current_tx_queue_node->current_chunk_index + 1 == current_tx_queue_node->chunk_amount) goto send_last_chunk;
+
+send_chunk:
+    data_exchange_size = calculate_exchange_size(current_tx_queue_node->prepend_size, current_tx_queue_node->current_chunk_index);
+
+    buffer_header_location = current_tx_queue_node->current_chunk_index == 0 ? current_tx_queue_node->packet->packet_data_start - data_exchange_size : current_tx_queue_node->packet->packet_data_start + (((current_tx_queue_node->current_chunk_index-1) * (current_tx_queue_node->chunk_data_size)) + current_tx_queue_node->chunk_data_size - sizeof(struct SwiftNetPacketMetadata)) - data_exchange_size;
+
+    prepare_packet_for_send(buffer_header_location, current_tx_queue_node->temp_data_buffer, current_tx_queue_node->prepend_buffer, data_exchange_size, &current_tx_queue_node->network_data, current_tx_queue_node->current_chunk_index);
+
+    HANDLE_CHECKSUM(buffer_header_location, current_tx_queue_node->chunk_data_size - (current_tx_queue_node->current_chunk_index == 0 ? sizeof(struct SwiftNetPacketMetadata) : 0), &current_tx_queue_node->network_data, current_tx_queue_node->current_chunk_index == 0);
+
+    SWIFTNET_SEND_PACKET(&current_tx_queue_node->network_data, buffer_header_location, current_tx_queue_node->chunk_data_size - (current_tx_queue_node->current_chunk_index == 0 ? sizeof(struct SwiftNetPacketMetadata) : 0), current_tx_queue_node->current_chunk_index == 0, goto drop_packet);
+
+    cleanup_sent_packet(buffer_header_location, current_tx_queue_node->temp_data_buffer, data_exchange_size);
+
+    current_tx_queue_node->current_chunk_index++;
+    bulk_index++;
+    if(bulk_index < 16) goto check_path;
+
+    goto get_node;
+
+send_last_chunk:
+    data_exchange_size = current_tx_queue_node->current_chunk_index == 0 ? current_tx_queue_node->prepend_size + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata) : current_tx_queue_node->prepend_size + PACKET_HEADER_SIZE;
+    last_packet_off = calculate_pcap_offset(current_tx_queue_node->current_chunk_index, current_tx_queue_node->mtu);
+    buffer_header_location = (current_tx_queue_node->packet->packet_data_start + last_packet_off) - data_exchange_size;
+
+    bytes_to_send = (uint16_t)(current_tx_queue_node->packet_length - last_packet_off + data_exchange_size);
+
+    bytes_to_send_net_order = htons(bytes_to_send - current_tx_queue_node->prepend_size);
+
+    prepare_packet_for_send(buffer_header_location, current_tx_queue_node->temp_data_buffer, current_tx_queue_node->prepend_buffer, data_exchange_size, &current_tx_queue_node->network_data, current_tx_queue_node->current_chunk_index);
+
+    memcpy(IP_HEADER_LOCATION(buffer_header_location, &current_tx_queue_node->network_data) + offsetof(struct SwiftNetIp, ip_len), &bytes_to_send_net_order, SIZEOF_FIELD(struct SwiftNetIp, ip_len));
+
+    HANDLE_CHECKSUM(buffer_header_location, current_tx_queue_node->packet_length - last_packet_off, &current_tx_queue_node->network_data, current_tx_queue_node->current_chunk_index == 0);
+
+    SWIFTNET_SEND_PACKET(&current_tx_queue_node->network_data, buffer_header_location, current_tx_queue_node->packet_length - last_packet_off, current_tx_queue_node->current_chunk_index == 0, goto drop_packet);
+
+    cleanup_sent_packet(buffer_header_location, current_tx_queue_node->temp_data_buffer, data_exchange_size);
+
+    // Start sending lost packets
+    current_tx_queue_node->sending_lost_chunks = true;
+
+    if(current_tx_queue_node->processing_lost_chunks) goto get_node;
+
+request_lost_chunks:
+    current_tx_queue_node->lost_chunks_index = 0;
+    current_tx_queue_node->processing_lost_chunks = 0;
+
+    printf("request buffer data dump: ");
+    for (uint32_t i = 0; i < GET_PREPEND_SIZE(&current_tx_queue_node->network_data) + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata); i++) {
+        printf("%d ", current_tx_queue_node->request_lost_packets_buffer[i]);
+    }
+    printf("\n");
+
+    *(uint16_t*)(IP_HEADER_LOCATION(current_tx_queue_node->request_lost_packets_buffer, &current_tx_queue_node->network_data) + offsetof(struct SwiftNetIp, ip_sum)) = htons(0);
+    memset(CHUNK_METADATA_LOCATION(current_tx_queue_node->request_lost_packets_buffer, &current_tx_queue_node->network_data) + offsetof(struct SwiftNetChunkMetadata, checksum), 0x00, SIZEOF_FIELD(struct SwiftNetChunkMetadata, checksum));
+
+    HANDLE_CHECKSUM(current_tx_queue_node->request_lost_packets_buffer, 0, &current_tx_queue_node->network_data, true);
+
+    SWIFTNET_SEND_INTERNAL_PACKET(&current_tx_queue_node->network_data, current_tx_queue_node->request_lost_packets_buffer, 0, true, goto drop_packet);
+    gettimeofday(&tv, NULL);
+    current_tx_queue_node->last_request_time = (uint32_t)(tv.tv_sec * 1000 + tv.tv_usec / 1000);
+
+
+check_lost_chunks:
+    status = atomic_load_explicit(&current_tx_queue_node->packet_sending->updated, memory_order_acquire);
+    
+    switch (status) {
+        case NO_UPDATE: 
+            gettimeofday(&tv, NULL);
+            if(current_tx_queue_node->last_request_time + 250 < (uint32_t)(tv.tv_sec * 1000 + tv.tv_usec / 1000)) goto request_lost_chunks;
+                        
+            goto get_node;
+        case UPDATED_LOST_CHUNKS:
+            atomic_store_explicit(&current_tx_queue_node->packet_sending->updated, NO_UPDATE, memory_order_release);
+            current_tx_queue_node->processing_lost_chunks = 1;
+            goto process_lost_chunks;
+        case SUCCESSFULLY_RECEIVED:
+            atomic_store_explicit(&current_tx_queue_node->packet_sending->updated, NO_UPDATE, memory_order_release);
+            goto completed_packet_send;
+    }
+
+
+process_lost_chunks:
+    if(current_tx_queue_node->lost_chunks_index == current_tx_queue_node->packet_sending->lost_chunks_size) goto request_lost_chunks;
+    current_tx_queue_node->current_chunk_index = current_tx_queue_node->packet_sending->lost_chunks[current_tx_queue_node->lost_chunks_index];
+    current_tx_queue_node->lost_chunks_index++;
+    if(current_tx_queue_node->current_chunk_index + 1 == current_tx_queue_node->chunk_amount) goto send_last_chunk; 
+    else goto send_chunk;
+
+completed_packet_send:
+    printf("completed packet send\n");
+    if (current_tx_queue_node->tx_queue_connection->num_packets_sending == 1) current_tx_queue_node->tx_queue_connection->connection_allocated = 0;
+    current_tx_queue_node->tx_queue_connection->num_packets_sending--;
+
+    remove_node(current_tx_queue_node);
+    goto get_node;
+
+drop_packet:
+    PRINT_ERROR("Packet Dropped\n");
+    if (current_tx_queue_node->tx_queue_connection->num_packets_sending == 1) current_tx_queue_node->tx_queue_connection->connection_allocated = 0;
+    current_tx_queue_node->tx_queue_connection->num_packets_sending--;
+    remove_node(current_tx_queue_node);
+    goto get_node;
+
+exit_thread:
+    return NULL;
 }
 
 void swiftnet_send_packet(
     const uint16_t target_maximum_transmission_unit,
     const struct SwiftNetPortInfo port_info,
-    const struct SwiftNetPacketBuffer* const packet,
+    struct SwiftNetPacketBuffer* const packet,
     const uint32_t packet_length,
-    const struct in_addr* const target_addr,
+    struct in_addr* const target_addr,
     struct SwiftNetHashMap* const packets_sending,
     const struct SwiftNetEtherHeader eth_hdr,
-    const struct SwiftNetNetworkData network_data
+    const struct SwiftNetNetworkData network_data,
+    const bool wait,
+    struct TxQueueConnection* tx_queue_connection
     #ifndef SWIFT_NET_DISABLE_REQUESTS
         , struct RequestSent* const request_sent
         , const bool response
@@ -364,289 +532,129 @@ void swiftnet_send_packet(
 
     prepend_size = GET_PREPEND_SIZE(&network_data);
 
-    if(chunk_amount > 1) {
-        struct SwiftNetChunkMetadata chunk_metadata;
-        struct SwiftNetPacketMetadata packet_metadata;
-        struct SwiftNetIp ip_header;
-        uint16_t net_order_len;
-        struct SwiftNetPacketSending* new_packet_sending;
-        struct PacketSendingKey* key_data_mem;
-        uint32_t current_offset;
-        uint32_t chunk_data_size;
-        uint16_t bytes_to_send;
-        uint16_t bytes_to_send_net_order;
+    struct TxQueueNode new_node = (struct TxQueueNode){
+        .prepend_size = prepend_size,
+        .packet_type = packet_type,
+        .mtu = mtu,
+        .packet_id = packet_id,
+        .port_info = port_info,
+        .packet = packet,
+        .chunk_amount = chunk_amount,
+        .packet_length = packet_length,
+        .target_addr = target_addr,
+        .eth_hdr = eth_hdr,
+        .network_data = network_data,
+        .tx_queue_connection = tx_queue_connection,
+        .sending_lost_chunks = false,
+        #ifndef SWIFT_NET_DISABLE_REQUESTS
+            .request_sent = request_sent,
+            .response = response,
+            .request_packet_id = request_packet_id
+        #endif
+    };
 
+    struct SwiftNetChunkMetadata chunk_metadata;
+    struct SwiftNetPacketMetadata packet_metadata;
+    struct SwiftNetIp ip_header;
+    struct PacketSendingKey* packet_sending_key;
+    struct SwiftNetIp request_ip_header;
+    struct SwiftNetChunkMetadata request_chunk_metadata;
+    struct SwiftNetPacketMetadata request_packet_metadata;
 
-        PCAP_ONLY uint32_t data_exchange_size;
-        PCAP_ONLY uint8_t* buffer_header_location;
-        PCAP_ONLY uint8_t temp_data_buffer[prepend_size + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata)];
+    packet_metadata = construct_packet_metadata(
+        packet_length,
+        chunk_amount
+    );
 
-        DPDK_ONLY struct rte_mbuf* restrict current_buffer;
+    chunk_metadata = construct_chunk_metadata(
+        #ifndef SWIFT_NET_DISABLE_REQUESTS
+        packet_type,
+        #else
+        MESSAGE,
+        #endif
+        0,
+        port_info
+    );
 
-        packet_metadata = construct_packet_metadata(
-            packet_length,
-            chunk_amount
-        );
+    new_node.chunk_data_size = mtu - PACKET_HEADER_SIZE;
 
-        chunk_metadata = construct_chunk_metadata(
-            #ifndef SWIFT_NET_DISABLE_REQUESTS
-            packet_type,
-            #else
-            MESSAGE,
-            #endif
-            0,
-            port_info
-        );
+    ip_header = construct_ip_header(*target_addr, mtu, packet_id);
 
-        chunk_data_size = mtu - PACKET_HEADER_SIZE;
+    new_node.packet_sending = allocator_allocate(&packet_sending_memory_allocator);
+    if(unlikely(new_node.packet_sending == NULL)) {
+        PRINT_ERROR("Failed to send a packet: exceeded maximum amount of sending packets at the same time");
+        return;
+    }
 
-        ip_header = construct_ip_header(*target_addr, mtu, packet_id);
+    LOCK_ATOMIC_DATA_TYPE(&packets_sending->atomic_lock);
 
-        net_order_len = htons(mtu);
-        ip_header.ip_len = net_order_len;
+    packet_sending_key = allocator_allocate(&packet_sending_key_allocator);
+    *packet_sending_key = (struct PacketSendingKey){.packet_id = packet_id};
 
-        new_packet_sending = allocator_allocate(&packet_sending_memory_allocator);
-        if(unlikely(new_packet_sending == NULL)) {
-            PRINT_ERROR("Failed to send a packet: exceeded maximum amount of sending packets at the same time");
+    *new_node.packet_sending = (struct SwiftNetPacketSending){
+        .locked = false,
+        .lost_chunks = NULL,
+        .lost_chunks_size = 0,
+        .packet_id = packet_id,
+    };
+
+    #ifndef DISABLE_DYNAMIC_RATE_LIMITING
+    atomic_store_explicit(&new_node.packet_sending->current_send_delay, 50, memory_order_release);
+    #endif
+    atomic_store_explicit(&new_node.packet_sending->updated, NO_UPDATE, memory_order_release);
+
+    hashmap_insert(packet_sending_key, sizeof(struct PacketSendingKey), new_node.packet_sending, packets_sending);
+
+    UNLOCK_ATOMIC_DATA_TYPE(&packets_sending->atomic_lock);
+
+    // construct request lost packets buffer
+    request_ip_header = construct_ip_header(*target_addr, PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata), new_node.packet_sending->packet_id);
+
+    request_chunk_metadata = construct_chunk_metadata(
+        SEND_LOST_PACKETS_REQUEST,
+        0,
+        port_info
+    );
+
+    request_packet_metadata = construct_packet_metadata(0, 1);
+
+    #ifdef SWIFT_NET_BACKEND_PCAP
+    // prepare prepend buffer and exchange
+    CONSTRUCT_EXISTING_PACKET(&ip_header, &chunk_metadata, &packet_metadata, &network_data, &eth_hdr, 0, new_node.prepend_buffer);
+    CONSTRUCT_EXISTING_PACKET(&request_ip_header, &request_chunk_metadata, &request_packet_metadata, &network_data, &eth_hdr, 0, new_node.request_lost_packets_buffer);
+    #endif
+
+    tx_queue_connection->num_packets_sending++;
+
+    append_node_to_worker(&new_node);
+
+    if (wait) {
+        uint16_t byte;
+        uint8_t bit;
+
+        byte = new_node.node_index / 64;
+        bit = new_node.node_index % 64;
+
+    check_completed:
+        if(((*(tx_queue_worker_distributor.workers[new_node.worker_index].queue.used_bitmap + byte) & (UINT64_C(1) << bit)) == 0) || tx_queue_worker_distributor.workers[new_node.worker_index].queue.nodes[new_node.node_index].packet_id != packet_id) {
             return;
         }
 
-        LOCK_ATOMIC_DATA_TYPE(&packets_sending->atomic_lock);
+        usleep(10000);
 
-        key_data_mem = allocator_allocate(&packet_sending_key_allocator);
-        *key_data_mem = (struct PacketSendingKey){.packet_id = packet_id};
-
-        *new_packet_sending = (struct SwiftNetPacketSending){
-            .locked = false,
-            .lost_chunks = NULL,
-            .lost_chunks_size = 0,
-            .packet_id = packet_id,
-        };
-
-        #ifndef DISABLE_DYNAMIC_RATE_LIMITING
-        atomic_store_explicit(&new_packet_sending->current_send_delay, 50, memory_order_release);
-        #endif
-        atomic_store_explicit(&new_packet_sending->updated, NO_UPDATE, memory_order_release);
-
-        hashmap_insert(key_data_mem, sizeof(struct PacketSendingKey), new_packet_sending, packets_sending);
-
-        UNLOCK_ATOMIC_DATA_TYPE(&packets_sending->atomic_lock);
-        
-
-        #ifdef SWIFT_NET_BACKEND_PCAP
-        HANDLE_PACKET_CONSTRUCTION(&ip_header, &chunk_metadata, &packet_metadata, &network_data, &eth_hdr, 0, prepend_buffer);
-
-        data_exchange_size = prepend_size + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata);
-
-        buffer_header_location = packet->packet_data_start - data_exchange_size;
-
-        prepare_packet_for_send(buffer_header_location, temp_data_buffer, prepend_buffer, data_exchange_size, &network_data, 0);
-
-        HANDLE_CHECKSUM(buffer_header_location, chunk_data_size - sizeof(struct SwiftNetPacketMetadata), &network_data, true);
-
-        SWIFTNET_SEND_PACKET(&network_data, buffer_header_location, chunk_data_size - sizeof(struct SwiftNetPacketMetadata), true);
-
-        cleanup_sent_packet(buffer_header_location, temp_data_buffer, prepend_size + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata));
-
-        data_exchange_size = prepend_size + PACKET_HEADER_SIZE;
-        
-        for(uint32_t i = 1; ; i++) {
-            current_offset = ((i-1) * (chunk_data_size)) + chunk_data_size - sizeof(struct SwiftNetPacketMetadata);
-
-            #ifndef SWIFT_NET_DISABLE_DEBUGGING
-                if (check_debug_flag(SWIFTNET_DEBUG_PACKETS_SENDING)) {
-                    send_debug_message("Sent chunk: {\"chunk_index\": %d}\n", i);
-                }
-            #endif
-
-            buffer_header_location = packet->packet_data_start + current_offset - data_exchange_size;
-
-            prepare_packet_for_send(buffer_header_location, temp_data_buffer, prepend_buffer, data_exchange_size, &network_data, i);
-
-            if(i+1 == chunk_amount) {
-                bytes_to_send = (uint16_t)(packet_length - current_offset + data_exchange_size);
-
-                bytes_to_send_net_order = htons(bytes_to_send - prepend_size);
-
-                memcpy(IP_HEADER_LOCATION(buffer_header_location, &network_data) + offsetof(struct SwiftNetIp, ip_len), &bytes_to_send_net_order, SIZEOF_FIELD(struct SwiftNetIp, ip_len));
-
-                HANDLE_CHECKSUM(buffer_header_location, packet_length - current_offset, &network_data, false);
-
-                SWIFTNET_SEND_PACKET(&network_data, buffer_header_location, packet_length - current_offset, false);
-
-                cleanup_sent_packet(buffer_header_location, temp_data_buffer, data_exchange_size);
-
-                handle_lost_packets(new_packet_sending, packet, eth_hdr, target_addr, port_info.source_port, port_info.destination_port, packets_sending, &network_data, packet_length, &packet_metadata, mtu
-                #ifndef SWIFT_NET_DISABLE_REQUESTS
-                    , packet_type
-                #endif
-                );
-                
-                break;
-            } else {
-                HANDLE_CHECKSUM(buffer_header_location, chunk_data_size, &network_data, false);
-
-                SWIFTNET_SEND_PACKET(&network_data, buffer_header_location, chunk_data_size, false);
-
-                cleanup_sent_packet(buffer_header_location, temp_data_buffer, data_exchange_size);
-
-                #ifndef DISABLE_DYNAMIC_RATE_LIMITING
-                usleep(atomic_load_explicit(&new_packet_sending->current_send_delay, memory_order_acquire));
-                #endif
-            }
-        }
-        #elif defined(SWIFT_NET_BACKEND_DPDK)
-            {
-                uint8_t* buf_addr;
-
-                current_buffer = packet->dpdk_buffers[0];
-                buf_addr = rte_pktmbuf_mtod(current_buffer, uint8_t*);
-
-                memcpy(buf_addr, &eth_hdr, sizeof(eth_hdr));
-                memcpy(IP_HEADER_LOCATION(buf_addr, &network_data), &ip_header, sizeof(ip_header));
-                memcpy(CHUNK_METADATA_LOCATION(buf_addr, &network_data), &chunk_metadata, sizeof(chunk_metadata));
-                memcpy(PACKET_METADATA_LOCATION(buf_addr, &network_data), &packet_metadata, sizeof(packet_metadata));
-
-                HANDLE_CHECKSUM(buf_addr, chunk_data_size - sizeof(struct SwiftNetPacketMetadata), &network_data, true);
-
-                SWIFTNET_SEND_PACKET(&network_data, current_buffer, chunk_data_size - sizeof(struct SwiftNetPacketMetadata), true);
-
-                for (uint32_t i = 1; i < packet->buf_amount; i++) {
-                    current_offset = calculate_dpdk_offset(i, mtu);
-
-                    #ifndef SWIFT_NET_DISABLE_DEBUGGING
-                        if (check_debug_flag(SWIFTNET_DEBUG_PACKETS_SENDING)) {
-                            send_debug_message("Sent chunk: {\"chunk_index\": %d}\n", i);
-                        }
-                    #endif
-
-                    current_buffer = packet->dpdk_buffers[i];
-                    buf_addr = rte_pktmbuf_mtod(current_buffer, uint8_t*);
-
-                    chunk_metadata.chunk_index = i;
-                    chunk_metadata.checksum = 0;
-
-                    memcpy(buf_addr, &eth_hdr, sizeof(eth_hdr));
-                    memcpy(IP_HEADER_LOCATION(buf_addr, &network_data), &ip_header, sizeof(ip_header));
-                    memcpy(CHUNK_METADATA_LOCATION(buf_addr, &network_data), &chunk_metadata, sizeof(chunk_metadata));
-
-                    if (current_offset + packet->data_len_per_packet > packet_length) {
-                        uint16_t old_len;
-
-                        bytes_to_send = (uint16_t)(packet_length - current_offset + PACKET_HEADER_SIZE);
-
-                        bytes_to_send_net_order = htons(bytes_to_send);
-
-                        old_len = current_buffer->data_len;
-
-                        memcpy(IP_HEADER_LOCATION(buf_addr, &network_data) + offsetof(struct SwiftNetIp, ip_len), &bytes_to_send_net_order, sizeof(bytes_to_send_net_order));
-
-                        current_buffer->data_len = bytes_to_send + prepend_size;
-                        current_buffer->pkt_len = bytes_to_send + prepend_size;
-
-                        HANDLE_CHECKSUM(buf_addr, bytes_to_send - PACKET_HEADER_SIZE, &network_data, false);
-
-                        SWIFTNET_SEND_PACKET(&network_data, current_buffer, bytes_to_send - PACKET_HEADER_SIZE, false);
-
-                        current_buffer->data_len = old_len;
-                        current_buffer->pkt_len = old_len;
-
-                        handle_lost_packets(new_packet_sending, packet, eth_hdr, target_addr, port_info.source_port, port_info.destination_port, packets_sending, &network_data, packet_length, &packet_metadata, mtu
-                        #ifndef SWIFT_NET_DISABLE_REQUESTS
-                            , packet_type
-                        #endif
-                        );
-
-
-                        break;
-                    }
-
-                    HANDLE_CHECKSUM(buf_addr, chunk_data_size, &network_data, false);
-
-                    SWIFTNET_SEND_PACKET(&network_data, current_buffer, chunk_data_size, false);
-
-                    #ifndef DISABLE_DYNAMIC_RATE_LIMITING
-                    usleep(atomic_load_explicit(&new_packet_sending->current_send_delay, memory_order_acquire));
-                    #endif
-                }
-            }
-        #endif
-    } else {
-        uint16_t final_packet_size;
-        struct SwiftNetChunkMetadata chunk_metadata;
-        struct SwiftNetPacketMetadata packet_metadata;
-        struct SwiftNetIp ip_header;
-
-        DPDK_ONLY uint8_t* buf_ptr;
-        DPDK_ONLY struct rte_mbuf* restrict buffer;
-
-        PCAP_ONLY uint32_t data_exchange_size;
-
-        data_exchange_size = prepend_size + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata);
-
-        final_packet_size = (uint16_t)(prepend_size + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata) + packet_length);
-
-        chunk_metadata = construct_chunk_metadata(
-            #ifndef SWIFT_NET_DISABLE_REQUESTS
-            packet_type,
-            #else
-            MESSAGE,
-            #endif
-            0,
-            port_info
-        );
-
-        packet_metadata = construct_packet_metadata(packet_length, 1);
-
-        ip_header = construct_ip_header(*target_addr, final_packet_size - prepend_size, packet_id);
-
-        #ifdef SWIFT_NET_BACKEND_PCAP
-        HANDLE_PACKET_CONSTRUCTION(&ip_header, &chunk_metadata, &packet_metadata, &network_data, &eth_hdr, data_exchange_size, prepend_buffer);
-
-        prepare_packet_for_send(packet->packet_data_start - data_exchange_size, NULL, prepend_buffer, data_exchange_size, &network_data, 0);
-
-        HANDLE_CHECKSUM(packet->packet_data_start - data_exchange_size, packet_length, &network_data, &packet_metadata);
-
-        SWIFTNET_SEND_PACKET(&network_data, packet->packet_data_start - data_exchange_size, packet_length, &packet_metadata);
-        #elif defined(SWIFT_NET_BACKEND_DPDK)
-            buffer = packet->dpdk_buffers[0];
-            buf_ptr = rte_pktmbuf_mtod(buffer, uint8_t*);
-
-            memcpy(buf_ptr, &eth_hdr, sizeof(eth_hdr));
-            memcpy(IP_HEADER_LOCATION(buf_ptr, &network_data), &ip_header, sizeof(ip_header));
-            memcpy(CHUNK_METADATA_LOCATION(buf_ptr, &network_data), &chunk_metadata, sizeof(chunk_metadata));
-            memcpy(PACKET_METADATA_LOCATION(buf_ptr, &network_data), &packet_metadata, sizeof(packet_metadata));
-
-            HANDLE_CHECKSUM(buf_ptr, packet_length, &network_data, true);
-
-            if(final_packet_size != buffer->data_len) {
-                uint16_t old_len;
-
-                old_len = buffer->data_len;
-
-                buffer->pkt_len = final_packet_size;
-                buffer->data_len = final_packet_size;
-
-                SWIFTNET_SEND_PACKET(&network_data, buffer, packet_length, true);
-
-                buffer->pkt_len = old_len;
-                buffer->data_len = old_len;
-            } else {
-                SWIFTNET_SEND_PACKET(&network_data, buffer, packet_length, true);
-            }
-        #endif
+        goto check_completed;
     }
 }
 
 void swiftnet_client_send_packet(struct SwiftNetClientConnection* const client, struct SwiftNetPacketBuffer* restrict const packet, const uint32_t bytes_to_send) {
-    swiftnet_send_packet(client->maximum_transmission_unit, client->port_info, packet, bytes_to_send, &client->server_addr, &client->packets_sending, client->eth_header, client->network_data
+    swiftnet_send_packet(client->maximum_transmission_unit, client->port_info, packet, bytes_to_send, &client->server_addr, &client->packets_sending, client->eth_header, client->network_data, false, client->tx_queue_connection
     #ifndef SWIFT_NET_DISABLE_REQUESTS
         , NULL, false, 0
     #endif
     );
 }
 
-void swiftnet_server_send_packet(struct SwiftNetServer* const server, struct SwiftNetPacketBuffer* restrict const packet, const struct SwiftNetClientAddrData target, const uint32_t bytes_to_send) {
+void swiftnet_server_send_packet(struct SwiftNetServer* const server, struct SwiftNetPacketBuffer* restrict const packet, struct SwiftNetClientAddrData target, const uint32_t bytes_to_send) {
     struct SwiftNetPortInfo port_info;
     struct SwiftNetEtherHeader eth_hdr;
 
@@ -658,10 +666,37 @@ void swiftnet_server_send_packet(struct SwiftNetServer* const server, struct Swi
     memcpy(&eth_hdr, &server->eth_header, sizeof(eth_hdr));
     memcpy(&eth_hdr.ether_dhost, &target.mac_address, sizeof(eth_hdr.ether_dhost));
 
-    swiftnet_send_packet(target.maximum_transmission_unit, port_info, packet, bytes_to_send, &target.sender_address, &server->packets_sending, eth_hdr, server->network_data
+    swiftnet_send_packet(target.maximum_transmission_unit, port_info, packet, bytes_to_send, &target.sender_address, &server->packets_sending, eth_hdr, server->network_data, false, server->tx_queue_connection
+    #ifndef SWIFT_NET_DISABLE_REQUESTS
+        , NULL, false, 0
+   #endif
+    );
+}
+
+void swiftnet_client_send_packet_and_wait(struct SwiftNetClientConnection* const client, struct SwiftNetPacketBuffer* restrict const packet, const uint32_t bytes_to_send) {
+    swiftnet_send_packet(client->maximum_transmission_unit, client->port_info, packet, bytes_to_send, &client->server_addr, &client->packets_sending, client->eth_header, client->network_data, true, client->tx_queue_connection
     #ifndef SWIFT_NET_DISABLE_REQUESTS
         , NULL, false, 0
     #endif
+    );
+}
+
+void swiftnet_server_send_packet_and_wait(struct SwiftNetServer* const server, struct SwiftNetPacketBuffer* restrict const packet, struct SwiftNetClientAddrData target, const uint32_t bytes_to_send) {
+    struct SwiftNetPortInfo port_info;
+    struct SwiftNetEtherHeader eth_hdr;
+
+    port_info = (struct SwiftNetPortInfo){
+        .destination_port = target.port,
+        .source_port = server->server_port
+    };
+
+    memcpy(&eth_hdr, &server->eth_header, sizeof(eth_hdr));
+    memcpy(&eth_hdr.ether_dhost, &target.mac_address, sizeof(eth_hdr.ether_dhost));
+
+    swiftnet_send_packet(target.maximum_transmission_unit, port_info, packet, bytes_to_send, &target.sender_address, &server->packets_sending, eth_hdr, server->network_data, true, server->tx_queue_connection
+    #ifndef SWIFT_NET_DISABLE_REQUESTS
+        , NULL, false, 0
+   #endif
     );
 }
 

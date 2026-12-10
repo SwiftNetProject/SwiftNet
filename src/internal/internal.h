@@ -91,6 +91,11 @@ extern uint32_t lcores_used[];
 #define SERVER_LOOPBACK_INTERFACE_NAME "net_ring0\0"
 #endif
 
+#define TX_QUEUE_NODES 256
+#define TX_QUEUE_WORKERS 1
+
+#define PACKET_HEADER_SIZE (sizeof(struct SwiftNetIp) + sizeof(struct SwiftNetChunkMetadata))
+
 #define GET_INTERFACE_NAME(loopback, connection_type) \
     (connection_type == CONNECTION_TYPE_CLIENT ? (loopback ? CLIENT_LOOPBACK_INTERFACE_NAME : default_network_interface) : (loopback ? SERVER_LOOPBACK_INTERFACE_NAME : default_network_interface))
 
@@ -108,7 +113,7 @@ extern uint32_t lcores_used[];
     #define DISABLE_INTERNAL_CHECK
 #endif
 
-enum RequestLostPacketsReturnType {
+enum RequestLostPacketsReturnType : uint8_t {
     REQUEST_LOST_PACKETS_RETURN_UPDATED_BIT_ARRAY = 0x00,
     REQUEST_LOST_PACKETS_RETURN_COMPLETED_PACKET  = 0x01
 };
@@ -118,6 +123,73 @@ struct ReceiverPacketData {
     DPDK_ONLY struct rte_mbuf* dpdk_buf;
     uint32_t data_len;
 };
+
+struct TxQueueConnection {
+    struct SwiftNetNetworkData network_data;
+    uint32_t num_packets_sending;
+    uint8_t closed_connection:1, padding:6, connection_allocated:1;
+};
+
+struct TxQueueNode {
+    uint8_t prepend_size;
+    uint8_t packet_type;
+    uint16_t mtu;
+    uint16_t packet_id;
+    struct SwiftNetPortInfo port_info;
+    struct SwiftNetPacketBuffer* packet;
+    uint32_t chunk_amount;
+    uint32_t packet_length;
+    uint32_t chunk_data_size;
+    struct in_addr* target_addr;
+    struct SwiftNetEtherHeader eth_hdr;
+    struct SwiftNetNetworkData network_data;
+    uint32_t current_chunk_index;
+    uint16_t sending_lost_chunks:1, processing_lost_chunks:1, lost_chunks_index:14; 
+    uint16_t worker_index;
+    uint16_t node_index;
+    struct SwiftNetPacketSending* packet_sending;
+    uint32_t last_request_time;
+    struct TxQueueConnection* tx_queue_connection;
+    #ifndef SWIFT_NET_DISABLE_REQUESTS
+        struct RequestSent* request_sent;
+        bool response;
+        uint16_t request_packet_id;
+    #endif
+    PCAP_ONLY uint32_t data_exchange_size;
+    PCAP_ONLY uint8_t temp_data_buffer[sizeof(struct SwiftNetEtherHeader) + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata)];
+    PCAP_ONLY uint8_t prepend_buffer[sizeof(struct SwiftNetEtherHeader) + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata)];
+    PCAP_ONLY uint8_t request_lost_packets_buffer[sizeof(struct SwiftNetEtherHeader) + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata)];
+} SWIFT_NET_ALIGNED(8);
+
+struct TxQueue {
+    uint32_t capacity;
+    uint32_t size;
+    struct TxQueueNode* nodes;
+    _Atomic(uint64_t)* used_bitmap;
+} SWIFT_NET_ALIGNED(8);
+
+struct TxQueueWorker {
+    pthread_t thread;
+    uint32_t packet_len_processing;
+    struct TxQueue queue;
+} SWIFT_NET_ALIGNED(8);
+
+struct TxQueueWorkerDistributor {
+    struct TxQueueWorker workers[TX_QUEUE_WORKERS];
+    struct TxQueueConnection connections[16];
+    uint32_t total_packet_len;
+    _Atomic bool stop_workers;
+} SWIFT_NET_ALIGNED(8);
+
+extern struct TxQueueWorkerDistributor tx_queue_worker_distributor;
+
+extern void remove_node(struct TxQueueNode* const node);
+extern void append_node_to_worker(struct TxQueueNode* const node);
+extern struct TxQueueConnection* tx_queue_append_connection(struct SwiftNetNetworkData* const network_data);
+extern void tx_queue_close_connection(struct TxQueueConnection* const connection);
+extern void start_workers();
+extern void join_workers();
+extern void* tx_queue_process(void* const worker);
 
 // in body use variables "hashmap_item" and "hashmap_data"
 // "hashmap_item" contains pointer to current struct SwiftNetHashMapItem 
@@ -165,7 +237,6 @@ struct ReceiverPacketData {
 #elif defined(SWIFT_NET_BACKEND_PCAP)
 #define PACKET_PREPEND_SIZE(addr_type) ((addr_type == DLT_NULL) ? (uint8_t)sizeof(uint32_t) : addr_type == DLT_EN10MB ? (uint8_t)sizeof(struct SwiftNetEtherHeader) : (uint8_t)0)
 #endif
-#define PACKET_HEADER_SIZE (sizeof(struct SwiftNetIp) + sizeof(struct SwiftNetChunkMetadata))
 
 #define DEFAULT_MAC_ADDRESS_STRUCT (struct SwiftNetEtherHeader){.ether_dhost = {0xff,0xff,0xff,0xff,0xff,0xff}, .ether_type = htons(0x0800)}
 
@@ -439,16 +510,18 @@ extern uint16_t maximum_transmission_unit;
 extern void swiftnet_send_packet(
     const uint16_t target_maximum_transmission_unit,
     const struct SwiftNetPortInfo port_info,
-    const struct SwiftNetPacketBuffer* const packet,
+    struct SwiftNetPacketBuffer* const packet,
     const uint32_t packet_length,
-    const struct in_addr* const target_addr,
+    struct in_addr* const target_addr,
     struct SwiftNetHashMap* const packets_sending,
     const struct SwiftNetEtherHeader eth_hdr,
-    const struct SwiftNetNetworkData network_data
+    const struct SwiftNetNetworkData network_data,
+    const bool wait,
+    struct TxQueueConnection* tx_queue_connection
     #ifndef SWIFT_NET_DISABLE_REQUESTS
-    , struct RequestSent* const request_sent
-    , const bool response
-    , const uint16_t request_packet_id
+        , struct RequestSent* const request_sent
+        , const bool response
+        , const uint16_t request_packet_id
     #endif
 );
 

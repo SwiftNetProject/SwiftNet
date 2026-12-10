@@ -5,5 +5,5 @@ add_compile_definitions(
 )
 
 set(SWIFT_NET_INTERNAL_TESTING ON)
-set(SANITIZER "none")
+set(SANITIZER "address")
 set(BACKEND "pcap")
