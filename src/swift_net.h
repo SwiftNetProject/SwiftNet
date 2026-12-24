@@ -295,12 +295,14 @@ struct SwiftNetChunkStorageManager {
 } SWIFT_NET_ALIGNED(8);
 
 struct SwiftNetMemoryAllocator {
-    _Atomic uint64_t occupied;
-    _Atomic(struct SwiftNetMemoryAllocatorStack*) stacks[64];
+    _Atomic(uint64_t)* occupied;
+    _Atomic(struct SwiftNetMemoryAllocatorStack*)* stacks;
     _Atomic uint16_t stacks_allocated;
+    _Atomic uint32_t stacks_limit;
     uint32_t item_size;
     uint32_t chunk_item_amount;
     _Atomic uint8_t creating_stack;
+    _Atomic bool scaling_stacks;
 } SWIFT_NET_ALIGNED(8);
 
 struct SwiftNetVector {

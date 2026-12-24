@@ -50,6 +50,11 @@ MAYBE_UNUSED static inline void cleanup_pending_messages(struct SwiftNetHashMap*
         }
 
         if (((struct SwiftNetPendingMessage*)hashmap_data)->marked_cleanup == true) {
+
+            for(uint32_t inx = 0; inx < hashmap_data->cache.cache_size; inx++) {
+                allocator_free(&packet_queue_node_memory_allocator, hashmap_data->cache.cache[inx]);
+            }
+
             hashmap_remove(hashmap_item->key_original_data, hashmap_item->key_original_data_size, pending_messages);
 
             allocator_free(&pending_message_memory_allocator, hashmap_data);
@@ -65,25 +70,17 @@ static inline void handle_listener(struct Listener* const current_listener, MAYB
     struct SwiftNetHashMap* const client_connections = &current_listener->client_connections;
     struct SwiftNetHashMap* const servers = &current_listener->servers;
 
-    struct pcap_stat stats;
-
-    if (pcap_stats(current_listener->network_data.pcap, &stats) == 0) {
-        printf("received: %u\n", stats.ps_recv);
-        printf("dropped: %u\n", stats.ps_drop);
-        printf("interface dropped: %u\n", stats.ps_ifdrop);
-    }
-
     LOCK_ATOMIC_DATA_TYPE(&servers->atomic_lock);
     LOCK_ATOMIC_DATA_TYPE(&client_connections->atomic_lock);
 
     LOOP_HASHMAP(client_connections, struct SwiftNetClientConnection*,
-        //cleanup_packets_completed(&hashmap_data->packets_completed, closing);
-        //cleanup_pending_messages(&hashmap_data->pending_messages, closing);
+        cleanup_packets_completed(&hashmap_data->packets_completed, closing);
+        cleanup_pending_messages(&hashmap_data->pending_messages, closing);
     )
 
-    LOOP_HASHMAP(servers, struct SwiftNetClientConnection*,
-        //cleanup_packets_completed(&hashmap_data->packets_completed, closing);
-       // cleanup_pending_messages(&hashmap_data->pending_messages,  closing);
+    LOOP_HASHMAP(servers, struct SwiftNetServer*,
+       cleanup_packets_completed(&hashmap_data->packets_completed, closing);
+       cleanup_pending_messages(&hashmap_data->pending_messages,  closing);
     )
 
     UNLOCK_ATOMIC_DATA_TYPE(&servers->atomic_lock);

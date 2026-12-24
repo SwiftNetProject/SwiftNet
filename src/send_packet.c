@@ -212,8 +212,6 @@ static inline ALWAYS_INLINE void handle_lost_packets(
     
             prepare_packet_for_send(current_buffer_header_ptr, temp_data_buffer, prepend_buffer, exchange_size, network_data, lost_chunk_index);
 
-            // CONTINUE
-            // ADD ALL CONDITIONS
             if(unlikely(lost_chunk_index == chunk_amount - 1)) {
                 uint16_t bytes_to_complete;
                 uint16_t new_ip_len;
@@ -403,12 +401,6 @@ request_lost_chunks:
     current_tx_queue_node->lost_chunks_index = 0;
     current_tx_queue_node->processing_lost_chunks = 0;
 
-    printf("request buffer data dump: ");
-    for (uint32_t i = 0; i < GET_PREPEND_SIZE(&current_tx_queue_node->network_data) + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata); i++) {
-        printf("%d ", current_tx_queue_node->request_lost_packets_buffer[i]);
-    }
-    printf("\n");
-
     *(uint16_t*)(IP_HEADER_LOCATION(current_tx_queue_node->request_lost_packets_buffer, &current_tx_queue_node->network_data) + offsetof(struct SwiftNetIp, ip_sum)) = htons(0);
     memset(CHUNK_METADATA_LOCATION(current_tx_queue_node->request_lost_packets_buffer, &current_tx_queue_node->network_data) + offsetof(struct SwiftNetChunkMetadata, checksum), 0x00, SIZEOF_FIELD(struct SwiftNetChunkMetadata, checksum));
 
@@ -439,14 +431,13 @@ check_lost_chunks:
 
 
 process_lost_chunks:
-    if(current_tx_queue_node->lost_chunks_index == current_tx_queue_node->packet_sending->lost_chunks_size) goto request_lost_chunks;
+    if(current_tx_queue_node->lost_chunks_index >= current_tx_queue_node->packet_sending->lost_chunks_size) goto request_lost_chunks;
     current_tx_queue_node->current_chunk_index = current_tx_queue_node->packet_sending->lost_chunks[current_tx_queue_node->lost_chunks_index];
     current_tx_queue_node->lost_chunks_index++;
     if(current_tx_queue_node->current_chunk_index + 1 == current_tx_queue_node->chunk_amount) goto send_last_chunk; 
     else goto send_chunk;
 
 completed_packet_send:
-    printf("completed packet send\n");
     if (current_tx_queue_node->tx_queue_connection->num_packets_sending == 1) current_tx_queue_node->tx_queue_connection->connection_allocated = 0;
     current_tx_queue_node->tx_queue_connection->num_packets_sending--;
 

@@ -9,5 +9,5 @@ cp profiles/pcap_profile.cmake ./profile.cmake
 sudo ./build.sh
 cd ../tests/integration_tests/build
 
-cmake . -DBACKEND=pcap -DCMAKE_BUILD_TYPE=Debug -DSANITIZER=none -B .
+cmake . -DBACKEND=pcap -DCMAKE_BUILD_TYPE=Debug -DSANITIZER=address -B .
 make -B -j8

@@ -5,9 +5,9 @@ rm -f Makefile
 rm -f cmake_install.cmake
 
 cd ../../../build
-cp profiles/pcap_profile.cmake ./profile.cmake
+cp profiles/pcap_perf_profile.cmake ./profile.cmake
 sudo ./build.sh
 cd ../tests/performance_tests/build
 
-cmake . -DBACKEND=pcap -DCMAKE_BUILD_TYPE=Debug -DSANITIZER=address -B .
+cmake . -DBACKEND=pcap -DCMAKE_BUILD_TYPE=Release -DSANITIZER=none -B .
 make -B -j8

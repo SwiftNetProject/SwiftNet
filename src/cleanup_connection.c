@@ -69,8 +69,6 @@ static inline void remove_listener(const enum ConnectionType connection_type, ch
 
     if(listener->servers.size + listener->client_connections.size == 0) {
         struct TxQueueConnection* current_tx_connection;
-        // CONTINUE
-        // REMOVE EVERY TX_QUEUE_NODE that uses this network data
         for (uint32_t i = 0; i < SIZEOF_FIELD(struct TxQueueWorkerDistributor, connections) / sizeof(struct TxQueueConnection); i++) {
             current_tx_connection = &tx_queue_worker_distributor.connections[i];
 

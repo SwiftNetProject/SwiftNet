@@ -141,7 +141,6 @@ static inline void swiftnet_handle_packets(
     addr_type = GET_ADDR_TYPE(network_data);
 
     if (!valid_packet(network_data, &packet_data)) {
-        printf("invalid packet\n");
         goto exit;   
     }
 
@@ -318,8 +317,6 @@ static void pcap_packet_handle(uint8_t* const user, const struct pcap_pkthdr* re
     listener = (struct Listener*)user;
 
     port_info = (struct SwiftNetPortInfo*)(packet + PACKET_PREPEND_SIZE(listener->addr_type) + sizeof(struct SwiftNetIp) + offsetof(struct SwiftNetChunkMetadata, port_info));
-
-    printf("packet type gotten: %d\n", *(uint8_t*)(packet + PACKET_PREPEND_SIZE(listener->addr_type) + sizeof(struct SwiftNetIp) + offsetof(struct SwiftNetChunkMetadata, packet_type)));
 
     struct ReceiverPacketData packet_data = (struct ReceiverPacketData){.data = packet, .data_len = hdr->caplen};
 

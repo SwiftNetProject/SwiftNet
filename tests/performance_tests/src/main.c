@@ -7,9 +7,9 @@
 #include "../../../src/swift_net.h"
 #include "../../shared.h"
 
-#define LOOPBACK false
-#define PACKET_SIZE 10000000 // 10 MILLION BYTES
-#define PACKETS_TO_SEND 10 // HOW MANY PACKETS TO SEND
+#define LOOPBACK true
+#define PACKET_SIZE 100000000 // 10 MILLION BYTES
+#define PACKETS_TO_SEND 25 // HOW MANY PACKETS TO SEND
 
 // ********************** //
 // SEND 100 MILLION BYTES //
@@ -90,7 +90,7 @@ void send_large_packets(const bool loopback) {
     double elapsed = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9;
 
     PRINT_SUCCESS("Time to send: %.2f seconds", elapsed);
-    PRINT_SUCCESS("Bytes per second: %.2f", (PACKETS_TO_SEND * PACKET_SIZE) / elapsed)
+    PRINT_SUCCESS("Bytes per second: %.2f", ((uint64_t)PACKETS_TO_SEND * (uint64_t)PACKET_SIZE) / elapsed)
 
     swiftnet_client_cleanup(client);
 }

@@ -65,9 +65,6 @@ static inline void packet_completed(const uint16_t packet_id, const uint16_t sou
     struct SwiftNetPacketCompleted* new_packet_completed;
     struct PacketCompletedKey* key;
 
-    printf("packet completed rx size\n");
-
-
     new_packet_completed = allocator_allocate(&packet_completed_memory_allocator);
     *new_packet_completed = (struct SwiftNetPacketCompleted){.packet_id = packet_id, .marked_cleanup = false};
 
@@ -223,6 +220,7 @@ static inline void assign_metadata_pending_message(struct SwiftNetPendingMessage
 
 static inline void packet_into_pending_message_cache(struct SwiftNetPendingMessage* const pending_message, struct SwiftNetPacketQueueNode* const node) {
     if (unlikely(pending_message->cache.cache_size >= sizeof(pending_message->cache.cache) / sizeof(void*))) {
+        allocator_free(&packet_queue_node_memory_allocator, node);
         return;
     }
 
@@ -483,6 +481,10 @@ process_node:
             pending_message = create_new_pending_message(pending_messages, &pending_message_memory_allocator, &chunk_metadata, &packet_metadata, ip_header.ip_id);
         }
     } else {
+        if (IS_NET_MESSAGE(chunk_metadata.packet_type)) {
+            goto after_pending_message_process;
+        }
+
         if (pending_message->packet_data_start == NULL) {
             if (chunk_metadata.chunk_index != 0) {
                 packet_into_pending_message_cache(pending_message, node);
@@ -518,6 +520,7 @@ process_node:
         }
     }
 
+after_pending_message_process:
     checksum_received = chunk_metadata.checksum;
 
     memset(CHUNK_METADATA_LOCATION(packet_buffer, &network_data) + offsetof(struct SwiftNetChunkMetadata, checksum), 0x00, SIZEOF_FIELD(struct SwiftNetChunkMetadata, checksum));
@@ -545,8 +548,6 @@ process_node:
     #endif
 
     mtu = MIN(packet_metadata.maximum_transmission_unit, maximum_transmission_unit);
-
-    printf("processing packet type: %d\n", chunk_metadata.packet_type);
 
     switch(chunk_metadata.packet_type) {
         case REQUEST_INFORMATION:
@@ -594,8 +595,6 @@ process_node:
             uint32_t packet_length;
             uint16_t packet_length_net_order;
 
-            printf("req\n");
-
 
             case_mtu = MIN(packet_metadata.maximum_transmission_unit, maximum_transmission_unit);
 
@@ -627,8 +626,6 @@ process_node:
 
                     goto next_packet;
                 }
-
-                printf("packet not completed but null\n");
 
                 allocator_free(&packet_buffer_memory_allocator, packet_buffer);
 
@@ -692,7 +689,6 @@ process_node:
 
             HANDLE_CHECKSUM(buffer, lost_indexes_size, &network_data, true);
 
-            // CONTINUE
             SWIFTNET_SEND_INTERNAL_PACKET(&network_data, buffer, lost_indexes_size, true, (void)0);
 
             FREE_PACKET_CONSTRUCTION(buffer, &network_data);

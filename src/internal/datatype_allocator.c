@@ -7,7 +7,13 @@
 #include <unistd.h>
 
 static inline void free_stack_lock(struct SwiftNetMemoryAllocatorStack* const stack, struct SwiftNetMemoryAllocator* const allocator) {
-    atomic_fetch_and_explicit(&allocator->occupied, ~(UINT64_C(1) << stack->index), memory_order_acq_rel);
+    uint32_t byte;
+    uint8_t bit;
+
+    byte = stack->index / 64;
+    bit = stack->index % 64;
+
+    atomic_fetch_and_explicit(&allocator->occupied[byte], ~(UINT64_C(1) << bit), memory_order_acq_rel);
 }
 
 #ifdef SWIFT_NET_INTERNAL_TESTING
@@ -156,17 +162,23 @@ struct SwiftNetMemoryAllocatorStack* find_free_pointer_stack(struct SwiftNetMemo
     uint32_t stack_size;
     bool valid_size;
     struct SwiftNetMemoryAllocatorStack* stack;
+    uint32_t current_bitmap_index;
 
+
+    current_bitmap_index = 0;
 
     stacks_allocated = atomic_load_explicit(&allocator->stacks_allocated, memory_order_acquire);
 
+load_bitmap:
     invalid_bitmap = 0x00;
 
-    bitmap = atomic_load_explicit(&allocator->occupied, memory_order_acquire);
+    bitmap = atomic_load_explicit(&allocator->occupied[current_bitmap_index], memory_order_acquire);
 
 find_free_stack:
     if((bitmap | invalid_bitmap) == UINT64_MAX) {
-        return NULL;
+        current_bitmap_index++;
+        if (current_bitmap_index == atomic_load_explicit(&allocator->stacks_limit, memory_order_acquire) / 64) current_bitmap_index = 0;
+        goto load_bitmap;
     } else {
         first_free = (uint16_t)__builtin_ctzll(~(bitmap | invalid_bitmap));
     }
@@ -177,13 +189,13 @@ find_free_stack:
 
     new_bitmap = bitmap | (UINT64_C(1) << first_free);
 
-    if(!atomic_compare_exchange_strong_explicit(&allocator->occupied, &bitmap, new_bitmap, memory_order_acquire, memory_order_relaxed)) {
+    if(!atomic_compare_exchange_strong_explicit(&allocator->occupied[current_bitmap_index], &bitmap, new_bitmap, memory_order_acquire, memory_order_relaxed)) {
         goto find_free_stack;
     }
 
     stack = atomic_load_explicit(&allocator->stacks[first_free], memory_order_acquire);
 
-// process stack
+    // process stack
     stack_size = atomic_load_explicit(&stack->size, memory_order_acquire);
 
     valid_size = type == 0 ? (stack_size < allocator->chunk_item_amount) : (stack_size <= allocator->chunk_item_amount && stack_size > 0);
@@ -202,10 +214,15 @@ find_free_stack:
 struct SwiftNetMemoryAllocator allocator_create(const uint32_t item_size, const uint32_t chunk_item_amount) {
     void* allocated_memory;
     void* pointers_memory;
+    void* occupied_memory;
+    void* stacks_memory;
     struct SwiftNetMemoryAllocatorStack* first_stack;
     struct SwiftNetMemoryAllocator new_allocator;
     uint32_t i;
 
+
+    occupied_memory = calloc(64, sizeof(void*));
+    stacks_memory = calloc(64, sizeof(void*));
 
     allocated_memory = malloc(item_size * chunk_item_amount);
     pointers_memory = malloc(chunk_item_amount * sizeof(void*));
@@ -229,14 +246,16 @@ struct SwiftNetMemoryAllocator allocator_create(const uint32_t item_size, const 
     new_allocator = (struct SwiftNetMemoryAllocator){
         .item_size = item_size,
         .chunk_item_amount = chunk_item_amount,
-        .stacks_allocated = 1
+        .stacks_allocated = 1,
+        .occupied = occupied_memory,
+        .stacks = stacks_memory
     };
 
-    memset(&new_allocator.stacks, 0x00, sizeof(void*) * 64);
+    atomic_store_explicit(&new_allocator.stacks_limit, 64, memory_order_release);
 
     new_allocator.stacks[0] = first_stack;
 
-    atomic_store_explicit(&new_allocator.occupied, 0x00, memory_order_release);
+    atomic_store_explicit(&new_allocator.occupied[0], 0x00, memory_order_release);
 
     for(i = 0; i < chunk_item_amount; i++) {
         (*((void **)pointers_memory + i) = (uint8_t*)allocated_memory + (i * item_size));
@@ -244,6 +263,7 @@ struct SwiftNetMemoryAllocator allocator_create(const uint32_t item_size, const 
 
     ASAN_POISON(first_stack->data, new_allocator.item_size * chunk_item_amount);
 
+    atomic_store_explicit(&new_allocator.scaling_stacks, 0, memory_order_release);
     atomic_store_explicit(&new_allocator.creating_stack, STACK_CREATING_UNLOCKED, memory_order_release);
 
     #ifdef SWIFT_NET_INTERNAL_TESTING
@@ -252,6 +272,41 @@ struct SwiftNetMemoryAllocator allocator_create(const uint32_t item_size, const 
     #endif
 
     return new_allocator;
+}
+
+static void scale_stacks_limit(struct SwiftNetMemoryAllocator* const memory_allocator) {
+    _Atomic(uint64_t)* new_occupied_bitmap_addr;
+    _Atomic(struct SwiftNetMemoryAllocatorStack*)* new_stack_pointers_addr;
+    bool locked;
+    bool expecting;
+    uint32_t stacks_limit;
+
+
+    expecting = true;
+    locked = false;
+    while(!atomic_compare_exchange_strong_explicit(&memory_allocator->scaling_stacks, &locked, expecting, memory_order_acquire, memory_order_relaxed)) {
+        locked = false;
+        expecting = false;
+    }
+
+    if (!expecting) {
+        return;
+    }
+
+    stacks_limit = atomic_load_explicit(&memory_allocator->stacks_limit, memory_order_acquire);
+    stacks_limit *= 2; // Make modifiable incremental via memory allocation scale definition
+    atomic_store_explicit(&memory_allocator->stacks_limit, stacks_limit, memory_order_release);
+
+    new_occupied_bitmap_addr = realloc(memory_allocator->occupied, sizeof(_Atomic(uint64_t)) * ((stacks_limit + 63) / 64));
+    new_stack_pointers_addr = realloc(memory_allocator->stacks, stacks_limit * sizeof(void*));
+
+    memory_allocator->occupied = new_occupied_bitmap_addr;
+    memory_allocator->stacks = new_stack_pointers_addr;
+
+
+    UNLOCK_ATOMIC_DATA_TYPE(&memory_allocator->scaling_stacks);
+
+    return;
 }
 
 static void create_new_stack(struct SwiftNetMemoryAllocator* const memory_allocator) {
@@ -285,9 +340,8 @@ acquire_creating_lock:
 allocate_stack:
     // check if max size of stacks has been reached
     if (memory_allocator->stacks_allocated == 64) {
-        atomic_store_explicit(&memory_allocator->creating_stack, false, memory_order_release);
-
-        return;
+        // reaching max stacks allocated
+        scale_stacks_limit(memory_allocator);
     }
 
     chunk_item_amount = memory_allocator->chunk_item_amount;
@@ -466,5 +520,8 @@ void allocator_destroy(struct SwiftNetMemoryAllocator* const memory_allocator
 
         free(current_stack);
     }
+
+    free(memory_allocator->occupied);
+    free(memory_allocator->stacks);
 }
 
