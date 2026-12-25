@@ -156,9 +156,13 @@ struct TxQueueNode {
         uint16_t request_packet_id;
     #endif
     PCAP_ONLY uint32_t data_exchange_size;
+    #ifdef SWIFT_NET_BACKEND_PCAP
     PCAP_ONLY uint8_t temp_data_buffer[sizeof(struct SwiftNetEtherHeader) + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata)];
     PCAP_ONLY uint8_t prepend_buffer[sizeof(struct SwiftNetEtherHeader) + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata)];
     PCAP_ONLY uint8_t request_lost_packets_buffer[sizeof(struct SwiftNetEtherHeader) + PACKET_HEADER_SIZE + sizeof(struct SwiftNetPacketMetadata)];
+    #elifdef SWIFT_NET_BACKEND_DPDK
+    DPDK_ONLY uint8_t* request_lost_packets_buffer;
+    #endif
 } SWIFT_NET_ALIGNED(8);
 
 struct TxQueue {

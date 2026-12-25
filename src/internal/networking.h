@@ -149,6 +149,25 @@
             if(packet_metadata != NULL) memcpy(buffer_name + sizeof(*eth_hdr) + sizeof(*ip_header) + sizeof(*chunk_metadata), packet_metadata, sizeof(struct SwiftNetPacketMetadata)); \
         }
 
+    #define HANDLE_PACKET_CONSTRUCTION(ip_header, chunk_metadata, packet_metadata, network_data, eth_hdr, data_size, buffer_name) \
+        *(buffer_name##buffer_size) = data_size + (packet_metadata == NULL ? 0 : sizeof(struct SwiftNetPacketMetadata)) + PACKET_HEADER_SIZE + GET_PREPEND_SIZE(network_data); \
+        *(buffer_name##_internal_mem_buf) = rte_pktmbuf_alloc((network_data)->mem_pool); \
+        buffer_name = (uint8_t*)rte_pktmbuf_append(buffer_name##_internal_mem_buf, buffer_name##buffer_size); \
+        ASSUME(buffer_name != NULL); \
+        buffer_name##_internal_mem_buf->data_len = buffer_name##buffer_size; \
+        buffer_name##_internal_mem_buf->pkt_len = buffer_name##buffer_size; \
+        if((network_data)->addr_type == 0) { \
+            memcpy(buffer_name, ip_header, sizeof(*ip_header)); \
+            memcpy(buffer_name + sizeof(*ip_header), chunk_metadata, sizeof(*chunk_metadata)); \
+            if(packet_metadata != NULL) memcpy(buffer_name + sizeof(*ip_header) + sizeof(*chunk_metadata), packet_metadata, sizeof(struct SwiftNetPacketMetadata)); \
+        } else { \
+            memcpy(buffer_name, eth_hdr, sizeof(*eth_hdr)); \
+            memcpy(buffer_name + sizeof(*eth_hdr), ip_header, sizeof(*ip_header)); \
+            memcpy(buffer_name + sizeof(*eth_hdr) + sizeof(*ip_header), chunk_metadata, sizeof(*chunk_metadata)); \
+            if(packet_metadata != NULL) memcpy(buffer_name + sizeof(*eth_hdr) + sizeof(*ip_header) + sizeof(*chunk_metadata), packet_metadata, sizeof(struct SwiftNetPacketMetadata)); \
+        }
+
+
     #define SWIFTNET_LOOP_PACKETS(network_data, listener) \
         while(atomic_load_explicit(&(network_data)->closing, memory_order_acquire) == false) { \
             struct rte_mbuf* buffers[DPDK_BURST_SIZE]; \
